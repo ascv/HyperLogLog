@@ -58,6 +58,7 @@ hll = HyperLogLog(p=12)  # 2^p registers (default p=12 = 4096 registers)
 hll.add('data')          # Add item (returns None)
 hll.add_many(['a', 'b']) # Add every item of an iterable
 hll.cardinality()        # Get estimate (returns int)
+hll.cardinality(method='martingale')  # Less error if not merged, but depends on insertion order
 hll.merge(other_hll)     # Merge another HyperLogLog (must have same p)
 hll.hash('data')         # Get Murmur64A hash value
 hll.get_register(i)      # Get register value (0-63)

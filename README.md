@@ -64,6 +64,8 @@ Changelog
   representation now stores 26 bits of each hash instead of a register index,
   still using 4 bytes per entry. With `p=12` the typical error for up to 768
   elements is about 0.01%, down from 1.1%.
+* Added `cardinality(method='martingale')`, an estimate with about 20% less
+  error than the default for HyperLogLogs that are not merged.
 * Added `add_many(iterable)` for adding every element of an iterable in one
   call. This is about twice as fast as calling `add()` in a loop on a list.
 * `add()` and `hash()` now also accept `bytearray`, `memoryview` and other
@@ -83,6 +85,8 @@ Changelog
 
 **Bug fixes:**
 
+* Fixed the estimate being undefined when every register holds the largest
+  value.
 * Fixed very large values of `max_sparse_buffer_size` allocating a buffer that
   was too small, which `add()` then wrote past.
 * Fixed `max_sparse_list_size=1` writing past the end of an empty buffer.
@@ -339,6 +343,31 @@ The buffer size can be set using `max_buffer_size`:
 >>> HyperLogLog(p=15, max_buffer_size=10**5)
 ```
 
+Martingale estimator
+--------------------
+
+By default the estimate is computed from the current registers. The martingale
+estimator [5, 6] instead updates a running estimate each time an element changes
+a register:
+```
+>>> hll = HyperLogLog(p=14)
+>>> hll.add_range(0, 10**6)
+>>> hll.cardinality(method='martingale')
+996320
+```
+
+Its error is about `0.83 / sqrt(2^p)` instead of `1.04 / sqrt(2^p)`. For `p=12`
+that is 1.3% instead of 1.6%. The difference to the default is that the estimate
+also depends on the order in which elements were added:
+
+* Two HyperLogLogs with the same elements can give different estimates.
+* When a merge with a dense `HyperLogLog` changes any registers, the running
+  estimate is replaced by the default estimate. Elements added after that
+  benefit from the martingale estimator again.
+
+Both methods give the same, nearly exact estimate in sparse representation. The
+running estimate is always maintained, so either method can be used at any time.
+
 License
 =======
 
@@ -360,3 +389,10 @@ References
 
 [4] O. Ertl, "ExaLogLog: Space-Efficient and Practical Approximate Distinct
     Counting up to the Exa-Scale," arXiv:2402.13726 [cs], 2024.
+
+[5] E. Cohen, "All-Distances Sketches, Revisited: HIP Estimators for Massive
+    Graphs Analysis," IEEE Transactions on Knowledge and Data Engineering 27(9),
+    2015.
+
+[6] D. Ting, "Streamed Approximate Counting of Distinct Elements: Beating
+    Optimal Batch Methods," KDD 2014.

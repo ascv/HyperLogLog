@@ -38,6 +38,10 @@ typedef struct {
     bool isCached; /* If the cache is up to date */
     bool isSparse; /* If sparse encoding is currently in use */
 
+    /* Fields used by the martingale estimator, only kept up to date when dense */
+    double martingale; /* Cardinality estimate */
+    double changeSum; /* See getChangeSum() */
+
     /* Fields used for sparse representation */
     SparseEntry* sparseRegisters; /* Sorted array of hash tokens */
     SparseEntry* sparseBuffer; /* Temporary buffer of entries to be merged */
@@ -309,6 +313,130 @@ static void getHistogram(HyperLogLog* self, uint64_t* histogram)
 }
 
 
+/* ========================= Martingale estimator ========================== */
+/*
+ * The martingale estimator [Cohen 2015, Ting 2014], also called the historic
+ * inverse probability estimator, counts the elements as they are added. An
+ * element that was not seen before changes a register with a probability P
+ * that follows from the current registers. So when a register changes, that
+ * stands for 1/P new elements on average, and we add 1/P to the estimate.
+ *
+ * It has a standard error of about 0.83/sqrt(m) for m registers, against
+ * 1.04/sqrt(m) for an estimate from the final registers. In return it depends
+ * on the order in which elements are added, and two estimates can't be merged.
+ * There are two cases in which it starts from another estimate:
+ *
+ *   - when switching to dense representation it starts from the estimate of
+ *     the sparse representation, which is nearly exact.
+ *   - when a merge changes the registers it starts again from the estimate of
+ *     the new registers.
+ */
+
+
+/* Gets the probability that the value for a random hash is greater than fsb. */
+static inline double changeProbability(uint64_t fsb, uint64_t p)
+{
+    if (fsb > 64 - p) return 0.0; /* The largest value */
+
+    return 1.0/(double)(1ULL << fsb);
+}
+
+
+/* Sums changeProbability() over all dense registers. Dividing this by the
+ * number of registers gives the probability that a new element changes a
+ * register. Adds the smallest terms first to limit rounding errors. */
+static double getChangeSum(HyperLogLog* self)
+{
+    double sum = 0.0;
+
+    for (int fsb = 64 - self->p; fsb >= 0; fsb--) {
+        sum += (double)self->histogram[fsb]*changeProbability(fsb, self->p);
+    }
+
+    return sum;
+}
+
+
+/* Raises a dense register to newFsb if it holds a smaller value. Returns true
+ * if the register changed, in which case the caller must update changeSum and
+ * the martingale estimate. */
+static inline bool updateDenseRegister(HyperLogLog* self, uint64_t index, uint8_t newFsb)
+{
+    uint64_t fsb = getDenseRegister(index, self->registers);
+
+    if (newFsb <= fsb) return false;
+
+    setDenseRegister(index, newFsb, self->registers);
+    self->histogram[newFsb] += 1; /* Increment the new count */
+    self->isCached = 0;
+
+    /* The register held fsb, so the histogram counts it there */
+    assert(self->histogram[fsb] > 0);
+    self->histogram[fsb] -= 1;
+
+    return true;
+}
+
+
+/* Adds an element with the given register index and value to a dense
+ * HyperLogLog. */
+static inline void addDense(HyperLogLog* self, uint64_t index, uint8_t newFsb)
+{
+    uint64_t fsb = getDenseRegister(index, self->registers);
+
+    if (!updateDenseRegister(self, index, newFsb)) return;
+
+    self->martingale += (double)self->size/self->changeSum;
+    self->changeSum -= changeProbability(fsb, self->p) -
+        changeProbability(newFsb, self->p);
+
+    /* Terms can be as small as 2^-62. A sum of 1 or more represents them well
+     * enough, but once it is smaller the terms lost to rounding could matter.
+     * Few elements change a register by then, so this is rarely reached. */
+    if (self->changeSum < 1.0) self->changeSum = getChangeSum(self);
+}
+
+
+/* Estimates the cardinality from the dense registers. */
+static double estimateFromRegisters(HyperLogLog* self)
+{
+    double alpha = 0.7213475;
+    double m = (double)self->size;
+    uint64_t q = 64 - self->p; /* Registers hold values in [0, q + 1] */
+    double z = m*tau((m - (double)self->histogram[q + 1])/m);
+
+    for (uint64_t k = q; k >= 1; --k) {
+        z += self->histogram[k];
+        z *= 0.5;
+    }
+
+    z += m*sigma((double)self->histogram[0]/m);
+
+    return alpha*m*(m/z);
+}
+
+
+/* Estimates the cardinality from the number of 26 bit indexes that occur among
+ * the tokens (linear counting). This corrects for elements that share an
+ * index. The buffer must be empty. */
+static double estimateFromTokens(HyperLogLog* self)
+{
+    double indexes = (double)(1UL << TOKEN_BITS);
+
+    return -indexes*log1p(-(double)self->sparseCount/indexes);
+}
+
+
+/* Rounds an estimate to an integer. The estimate is infinite if every register
+ * holds the largest value. */
+static inline uint64_t roundEstimate(double estimate)
+{
+    if (!(estimate < 18446744073709551616.0)) return UINT64_MAX; /* 2^64 */
+
+    return (uint64_t)round(estimate);
+}
+
+
 /* Transforms a HyperLogLog from sparse to dense representation. The buffer
  * must be empty. Returns 0 on success, -1 on allocation failure (sets
  * MemoryError). */
@@ -332,6 +460,8 @@ static int transformToDense(HyperLogLog* self) {
     }
 
     self->registers = registers;
+    self->martingale = estimateFromTokens(self);
+    self->changeSum = getChangeSum(self);
 
     free(self->sparseRegisters);
     self->sparseRegisters = NULL;
@@ -427,23 +557,6 @@ getSparseRegister(HyperLogLog* self, uint64_t index)
 /* ====================== HyperLogLog object methods ======================= */
 
 
-/* Raises a dense register to newFsb if it holds a smaller value. */
-static inline void updateDenseRegister(HyperLogLog* self, uint64_t index, uint8_t newFsb)
-{
-    uint64_t fsb = getDenseRegister(index, self->registers);
-
-    if (newFsb > fsb) {
-        setDenseRegister(index, newFsb, self->registers);
-        self->histogram[newFsb] += 1; /* Increment the new count */
-        self->isCached = 0;
-
-        /* The register held fsb, so the histogram counts it there */
-        assert(self->histogram[fsb] > 0);
-        self->histogram[fsb] -= 1;
-    }
-}
-
-
 /* Get the register value for a hash: the position of the first set bit in
  * the 64 - p bits that follow the index bits, counting from 1.
  *
@@ -473,8 +586,7 @@ static inline int addHash(HyperLogLog* self, uint64_t hash)
             hash >> (64 - TOKEN_BITS), hashRank(hash, TOKEN_BITS));
         self->isCached = 0;
     } else {
-        updateDenseRegister(self, hash >> (64 - self->p),
-            (uint8_t)hashRank(hash, self->p));
+        addDense(self, hash >> (64 - self->p), (uint8_t)hashRank(hash, self->p));
     }
 
     return 0;
@@ -727,45 +839,63 @@ static PyObject* HyperLogLog_add_range(HyperLogLog* self, PyObject* args)
 }
 
 
-/* Get a cardinality estimate */
-static PyObject* HyperLogLog_cardinality(HyperLogLog* self)
+/* Reads the method argument of cardinality(). Returns 1 for the martingale
+ * estimator, 0 for the default one and -1 on failure (sets an exception). */
+static int parseMethod(PyObject* const* args, Py_ssize_t nargs, PyObject* names)
 {
+    Py_ssize_t nkw = names == NULL ? 0 : PyTuple_GET_SIZE(names);
+
+    if (nargs + nkw == 0) return 0;
+
+    if (nargs + nkw > 1) {
+        PyErr_Format(PyExc_TypeError,
+            "cardinality() takes at most 1 argument (%zd given)", nargs + nkw);
+        return -1;
+    }
+
+    if (nkw == 1 && PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(names, 0), "method") != 0) {
+        PyErr_Format(PyExc_TypeError,
+            "cardinality() got an unexpected keyword argument '%U'",
+            PyTuple_GET_ITEM(names, 0));
+        return -1;
+    }
+
+    if (!PyUnicode_Check(args[0])) {
+        PyErr_Format(PyExc_TypeError, "method must be str, not %.200s",
+            Py_TYPE(args[0])->tp_name);
+        return -1;
+    }
+
+    if (PyUnicode_CompareWithASCIIString(args[0], "default") == 0) return 0;
+    if (PyUnicode_CompareWithASCIIString(args[0], "martingale") == 0) return 1;
+
+    PyErr_Format(PyExc_ValueError,
+        "method must be 'default' or 'martingale', not %R", args[0]);
+    return -1;
+}
+
+
+/* Get a cardinality estimate. Registered as METH_FASTCALL to keep the call
+ * without arguments cheap. */
+static PyObject* HyperLogLog_cardinality(HyperLogLog* self,
+    PyObject* const* args, Py_ssize_t nargs, PyObject* names)
+{
+    int useMartingale = parseMethod(args, nargs, names);
+
+    if (useMartingale < 0) return NULL;
     if (flushBuffer(self) < 0) return NULL;
 
-    if (self->isCached) {
-        return Py_BuildValue("K", self->cache);
+    if (useMartingale && !self->isSparse) {
+        return Py_BuildValue("K", roundEstimate(self->martingale));
     }
 
-    /* Estimate from the number of 26 bit indexes that occur among the tokens
-     * (linear counting). This corrects for elements that share an index. */
-    if (self->isSparse) {
-        double indexes = (double)(1UL << TOKEN_BITS);
-
-        self->cache = (uint64_t)round(
-            -indexes*log1p(-(double)self->sparseCount/indexes));
+    if (!self->isCached) {
+        self->cache = roundEstimate(self->isSparse ?
+            estimateFromTokens(self) : estimateFromRegisters(self));
         self->isCached = 1;
-
-        return Py_BuildValue("K", self->cache);
     }
 
-    double alpha = 0.7213475;
-    double m = (double)self->size;
-    uint64_t q = 64 - self->p; /* Registers hold values in [0, q + 1] */
-    double z = m*tau((m - (double)self->histogram[q + 1])/m);
-
-    uint64_t k;
-    for (k = q; k >= 1; --k) {
-        z += self->histogram[k];
-        z *= 0.5;
-    }
-
-    z += m*sigma((double)self->histogram[0]/m);
-    uint64_t estimate = (uint64_t)round(alpha*m*(m/z));
-
-    self->cache = estimate;
-    self->isCached = 1;
-
-    return Py_BuildValue("K", estimate);
+    return Py_BuildValue("K", self->cache);
 }
 
 
@@ -872,6 +1002,8 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
     }
 
     self->histogram[0] = self->size; /* Set the zeroes count */
+    self->martingale = 0.0;
+    self->changeSum = (double)self->size;
 
     if (sparse && p <= TOKEN_BITS) {
         self->isSparse = 1;
@@ -980,16 +1112,22 @@ static PyObject* HyperLogLog_merge(HyperLogLog* self, PyObject* args)
 
         uint64_t pos = 0, index;
         uint8_t fsb;
+        bool changed = false;
 
         if (otherHLL->isSparse) {
             while (nextSparseRegister(otherHLL, &pos, &index, &fsb)) {
-                updateDenseRegister(self, index, fsb);
+                changed |= updateDenseRegister(self, index, fsb);
             }
         } else {
             for (index = 0; index < self->size; index++) {
-                updateDenseRegister(self, index,
+                changed |= updateDenseRegister(self, index,
                     (uint8_t)getDenseRegister(index, otherHLL->registers));
             }
+        }
+
+        if (changed) {
+            self->martingale = estimateFromRegisters(self);
+            self->changeSum = getChangeSum(self);
         }
     }
 
@@ -1091,6 +1229,7 @@ static PyObject* HyperLogLog_new(PyTypeObject* type, PyObject*args, PyObject* kw
  *     1      added field
  *     2      isSparse field
  *     3      bytes object with the tokens if sparse, otherwise the registers
+ *     4      martingale estimate as a float, 0 if sparse
  *
  * Tokens are stored as 32 bit little-endian integers in increasing order.
  * Registers are stored in the 6 bit encoding described above, without the
@@ -1120,9 +1259,10 @@ static PyObject* HyperLogLog_reduce(HyperLogLog* self)
         if (data == NULL) return NULL;
     }
 
-    return Py_BuildValue("(O(iKi)(iKiN))", Py_TYPE(self),
+    return Py_BuildValue("(O(iKi)(iKiNd))", Py_TYPE(self),
         (int)self->p, (unsigned long long)self->seed, (int)self->isSparse,
-        STATE_VERSION, (unsigned long long)self->added, (int)self->isSparse, data);
+        STATE_VERSION, (unsigned long long)self->added, (int)self->isSparse, data,
+        self->isSparse ? 0.0 : self->martingale);
 }
 
 
@@ -1148,7 +1288,8 @@ static int getStateValue(PyObject* item, uint64_t* value)
 
 /* Replaces the contents of a HyperLogLog with tokens or dense registers. Takes
  * ownership of the array; pass NULL for the other one. The HyperLogLog must
- * have a buffer if tokens are passed. histogram is only used with registers. */
+ * have a buffer if tokens are passed. histogram is only used with registers.
+ * The martingale estimate starts from the estimate of the registers. */
 static void replaceContents(HyperLogLog* self, SparseEntry* tokens, uint64_t count,
     uint8_t* registers, const uint64_t* histogram, uint64_t added)
 {
@@ -1166,6 +1307,8 @@ static void replaceContents(HyperLogLog* self, SparseEntry* tokens, uint64_t cou
         self->sparseBuffer = NULL;
         self->isSparse = 0;
         memcpy(self->histogram, histogram, 65 * sizeof(uint64_t));
+        self->martingale = estimateFromRegisters(self);
+        self->changeSum = getChangeSum(self);
     }
 
     self->added = added;
@@ -1179,6 +1322,7 @@ static void replaceContents(HyperLogLog* self, SparseEntry* tokens, uint64_t cou
 static int setState(HyperLogLog* self, PyObject* state)
 {
     uint64_t version, added, isSparse;
+    double martingale;
     PyObject* data;
 
     if (PyTuple_GET_SIZE(state) < 1) {
@@ -1194,7 +1338,7 @@ static int setState(HyperLogLog* self, PyObject* state)
         return -1;
     }
 
-    if (PyTuple_GET_SIZE(state) != 4) {
+    if (PyTuple_GET_SIZE(state) != 5) {
         PyErr_SetString(PyExc_ValueError, "state has the wrong length");
         return -1;
     }
@@ -1206,6 +1350,14 @@ static int setState(HyperLogLog* self, PyObject* state)
 
     if (!PyBytes_Check(data)) {
         PyErr_SetString(PyExc_TypeError, "state data must be bytes");
+        return -1;
+    }
+
+    martingale = PyFloat_AsDouble(PyTuple_GET_ITEM(state, 4));
+    if (martingale == -1.0 && PyErr_Occurred()) return -1;
+
+    if (!(martingale >= 0.0)) { /* Also true for NaN */
+        PyErr_SetString(PyExc_ValueError, "state has an invalid estimate");
         return -1;
     }
 
@@ -1284,6 +1436,7 @@ static int setState(HyperLogLog* self, PyObject* state)
     }
 
     replaceContents(self, NULL, 0, registers, histogram, added);
+    self->martingale = martingale;
     return 0;
 }
 
@@ -1433,8 +1586,8 @@ static PyMethodDef HyperLogLog_methods[] = {
     {"add_range", (PyCFunction)HyperLogLog_add_range, METH_VARARGS,
      "Add a range of sequential integers [start, start+count) as 8-byte LE."
     },
-    {"cardinality", (PyCFunction)HyperLogLog_cardinality, METH_NOARGS,
-     "Get the cardinality."
+    {"cardinality", (PyCFunction)(void(*)(void))HyperLogLog_cardinality, METH_FASTCALL | METH_KEYWORDS,
+     "Get the cardinality estimate. method is 'default' or 'martingale'."
     },
     {"merge", (PyCFunction)HyperLogLog_merge, METH_VARARGS,
      "Merge another HyperLogLog."
