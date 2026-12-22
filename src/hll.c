@@ -676,8 +676,8 @@ static inline int getHashInput(PyObject* item, const char* what,
 }
 
 
-/* Hash an element and update its register. Returns 1 if the register was
- * updated, 0 if it was not and -1 on failure (sets an exception). */
+/* Hash an element and update its register. Returns -1 on failure (sets an
+ * exception) and a non-negative value otherwise. */
 static inline int addElement(HyperLogLog* self, PyObject* item, const char* what)
 {
     const char* data;
@@ -702,16 +702,10 @@ static inline int addElement(HyperLogLog* self, PyObject* item, const char* what
  * format string parsing on every call. */
 static PyObject* HyperLogLog_add(HyperLogLog* self, PyObject* item)
 {
-    int updated = addElement(self, item, "add() argument");
+    if (addElement(self, item, "add() argument") < 0) return NULL;
 
-    if (updated < 0) return NULL;
-
-    if (updated) {
-        Py_RETURN_TRUE;
-    } else {
-        Py_RETURN_FALSE;
-    }
-};
+    Py_RETURN_NONE;
+}
 
 
 /* Add every element of an iterable. This avoids a Python method call per

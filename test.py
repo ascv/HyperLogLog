@@ -80,21 +80,12 @@ class TestAdd(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.hll.add(data='a')
 
-    def test_return_value_indicates_register_update(self):
-
-        # Dense representation returns change status
-        hll = HyperLogLog(5, sparse=False)
-        changed = hll.add('asdf')
-        self.assertTrue(changed)
-        changed = hll.add('asdf')
-        self.assertFalse(changed)
-        changed = hll.add('otherdata')
-        self.assertTrue(changed)
-
-        # Sparse representation does not
-        hll = HyperLogLog(5, sparse=True)
-        changed = hll.add('asdf')
-        self.assertFalse(changed)
+    def test_returns_none(self):
+        for sparse in (True, False):
+            hll = HyperLogLog(5, sparse=sparse)
+            self.assertIsNone(hll.add('asdf'))
+            self.assertIsNone(hll.add('asdf'))
+            self.assertIsNone(hll.add('otherdata'))
 
 
 class TestHyperLogLogConstructor(unittest.TestCase):
