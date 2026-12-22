@@ -130,6 +130,85 @@ class TestHyperLogLogConstructor(unittest.TestCase):
         self.assertNotEqual(hll.hash('test'), hll2.hash('test'))
 
 
+def murmur64a_preimage(target, seed):
+    """Returns the 8 byte key whose MurmurHash64A hash is `target`."""
+    m = 0xc6a4a7935bd1e995
+    mask = (1 << 64) - 1
+    m_inv = pow(m, -1, 1 << 64)
+
+    def unshift(x):
+        return x ^ (x >> 47)
+
+    h = unshift(target)
+    h = (h * m_inv) & mask
+    h = unshift(h)
+    h = (h * m_inv) & mask
+    k = h ^ seed ^ ((8 * m) & mask)
+    k = (k * m_inv) & mask
+    k = unshift(k)
+    k = (k * m_inv) & mask
+
+    return k.to_bytes(8, 'little')
+
+
+class TestMaxRegisterValue(unittest.TestCase):
+    """A hash whose bits after the index are all zero must produce the
+    largest register value, 64 - p + 1, and must not disturb anything else."""
+
+    def check(self, p, sparse, use_add_range=False):
+        hll = HyperLogLog(p=p, sparse=sparse)
+        index = 5 % hll.size()
+        target = index << (64 - p)
+        key = murmur64a_preimage(target, hll.seed())
+        self.assertEqual(hll.hash(key), target)
+
+        if use_add_range:
+            hll.add_range(int.from_bytes(key, 'little'), 1)
+        else:
+            hll.add(key)
+
+        expected = [0] * hll.size()
+        expected[index] = 64 - p + 1
+        self.assertEqual(list(hll.registers()), expected)
+
+        histogram = hll._histogram()
+        self.assertEqual(sum(histogram), hll.size())
+        self.assertEqual(histogram[64 - p + 1], 1)
+        self.assertEqual(histogram[0], hll.size() - 1)
+
+    def test_dense(self):
+        for p in (2, 3, 4, 8, 12, 16):
+            self.check(p, sparse=False)
+
+    def test_sparse(self):
+        for p in (2, 3, 4, 8, 12, 16):
+            self.check(p, sparse=True)
+
+    def test_add_range(self):
+        for sparse in (True, False):
+            self.check(12, sparse=sparse, use_add_range=True)
+
+    def test_survives_pickle_merge_and_dense_conversion(self):
+        p = 8
+        hll = HyperLogLog(p=p, sparse=True)
+        key = murmur64a_preimage(5 << (64 - p), hll.seed())
+        hll.add(key)
+
+        restored = pickle.loads(pickle.dumps(hll))
+        self.assertEqual(restored.get_register(5), 64 - p + 1)
+
+        dense = HyperLogLog(p=p, sparse=False)
+        dense.merge(hll)
+        self.assertEqual(dense.get_register(5), 64 - p + 1)
+        self.assertEqual(sum(dense._histogram()), dense.size())
+
+        for i in range(5000):
+            hll.add(str(i))
+
+        self.assertEqual(hll.get_register(5), 64 - p + 1)
+        self.assertEqual(sum(hll._histogram()), hll.size())
+
+
 class TestHash(unittest.TestCase):
 
     def test_hash_str_and_bytes_are_equivalent(self):
