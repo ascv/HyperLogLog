@@ -1042,6 +1042,13 @@ class TestTokens(unittest.TestCase):
             hll.add(str(i))
             self.assertLessEqual(4 * hll._get_meta()['sparse_capacity'], 3073)
 
+    def test_buffer_size_does_not_overflow(self):
+        # 4 * 2^62 is zero modulo 2^64
+        for size in (2**62, 2**62 + 1, 2**64 - 1):
+            with self.subTest(size=size):
+                with self.assertRaises(MemoryError):
+                    HyperLogLog(p=12, max_sparse_buffer_size=size)
+
     def test_smallest_list_size(self):
         hll = HyperLogLog(p=12, max_sparse_list_size=1)
         self.assertEqual(hll._get_meta()['max_buffer_size'], 1)

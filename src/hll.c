@@ -904,7 +904,10 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
             }
         }
 
-        self->sparseBuffer = (SparseEntry*)malloc(sizeof(SparseEntry) * self->maxBufferSize);
+        /* The size in bytes must not overflow */
+        if (self->maxBufferSize <= SIZE_MAX/sizeof(SparseEntry)) {
+            self->sparseBuffer = (SparseEntry*)malloc(sizeof(SparseEntry) * self->maxBufferSize);
+        }
 
         if (self->sparseBuffer == NULL) {
             PyErr_NoMemory();

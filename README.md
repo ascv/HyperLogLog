@@ -83,6 +83,8 @@ Changelog
 
 **Bug fixes:**
 
+* Fixed very large values of `max_sparse_buffer_size` allocating a buffer that
+  was too small, which `add()` then wrote past.
 * Fixed `max_sparse_list_size=1` writing past the end of an empty buffer.
 * Fixed a register value of 65 being produced when every hashed bit after
   the register index was zero. In dense representation this overwrote the
