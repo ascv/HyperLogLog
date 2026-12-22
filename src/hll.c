@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 #include "hll.h"
 #include "structmember.h"
 #include "../lib/murmur2.h"
@@ -1181,11 +1182,10 @@ static PyObject* HyperLogLog_set_state(HyperLogLog* self, PyObject* state)
     uint64_t dumpSize = self->isSparse ? self->sparseCount : self->size;
     dumpSize += 65 + 7;
 
-    for (int i = 7; i < 65 + 7; i++) {
-        valPtr = PyList_GetItem(dump, i);
-        val = PyLong_AsUnsignedLong(valPtr);
-        self->histogram[i - 7] = val;
-    }
+    /* The serialized histogram (elements 7-71) is not loaded. The histogram
+     * is rebuilt from the registers below so that the two always agree, even
+     * if the state was edited or written by a release with a histogram bug. */
+    memset(self->histogram, 0, 65 * sizeof(uint64_t));
 
     if (self->isSparse) {
         uint64_t index;
@@ -1203,12 +1203,19 @@ static PyObject* HyperLogLog_set_state(HyperLogLog* self, PyObject* state)
             fsb = PyLong_AsUnsignedLong(PyList_GetItem(lst, 1));
 
             self->sparseRegisters[i] = SPARSE_ENTRY(index, fsb);
+            self->histogram[SPARSE_FSB(self->sparseRegisters[i])]++;
+        }
+
+        /* Registers without a sparse entry are zero */
+        if (self->size > self->sparseCount) {
+            self->histogram[0] += self->size - self->sparseCount;
         }
     } else {
         for (uint64_t i = 65 + 7; i < dumpSize; i++) {
             valPtr = PyList_GetItem(dump, i);
             val = PyLong_AsUnsignedLong(valPtr);
             setDenseRegister(i - 72, (uint8_t)val, self->registers);
+            self->histogram[getDenseRegister(i - 72, self->registers)]++;
         }
     }
 
