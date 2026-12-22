@@ -129,6 +129,41 @@ class TestHyperLogLogConstructor(unittest.TestCase):
         hll2 = HyperLogLog(5, seed=20000)
         self.assertNotEqual(hll.hash('test'), hll2.hash('test'))
 
+
+class TestHash(unittest.TestCase):
+
+    def test_hash_str_and_bytes_are_equivalent(self):
+        hll = HyperLogLog(5)
+        self.assertEqual(hll.hash('t\u00e9st'), hll.hash('t\u00e9st'.encode('utf-8')))
+
+    def test_hash_bytes_like(self):
+        hll = HyperLogLog(5)
+        expected = hll.hash(b'some bytes')
+        self.assertEqual(hll.hash(bytearray(b'some bytes')), expected)
+        self.assertEqual(hll.hash(memoryview(b'some bytes')), expected)
+
+    def test_hash_releases_buffer(self):
+        item = bytearray(b'some bytes')
+        HyperLogLog(5).hash(item)
+        item.append(1)  # raises BufferError if the export was not released
+
+    def test_hash_type_check(self):
+        hll = HyperLogLog(5)
+
+        for item in (123, 1.5, None, ['a'], object()):
+            with self.assertRaises(TypeError):
+                hll.hash(item)
+
+    def test_hash_argument_count(self):
+        hll = HyperLogLog(5)
+
+        with self.assertRaises(TypeError):
+            hll.hash()
+
+        with self.assertRaises(TypeError):
+            hll.hash('a', 'b')
+
+
 class TestMerging(unittest.TestCase):
 
     def test_only_same_size_can_be_merged(self):

@@ -629,10 +629,41 @@ static void HyperLogLog_dealloc(HyperLogLog* self)
 }
 
 
+/* Get a pointer to, and the length of, the bytes to hash for an element.
+ * Accepts bytes, str (hashed as UTF-8) and any other object exporting a
+ * contiguous buffer. Returns 0 on success, -1 on failure (sets an exception).
+ *
+ * On success the caller must call PyBuffer_Release(view) once it is done with
+ * the data. This is a no-op unless the buffer protocol path was taken. */
+static inline int getHashInput(PyObject* item, const char* method,
+    const char** data, Py_ssize_t* dataLen, Py_buffer* view)
+{
+    view->obj = NULL; /* Only set when the buffer protocol path is taken */
+
+    if (PyBytes_Check(item)) {
+        *data = PyBytes_AS_STRING(item);
+        *dataLen = PyBytes_GET_SIZE(item);
+    } else if (PyUnicode_Check(item)) {
+        *data = PyUnicode_AsUTF8AndSize(item, dataLen);
+        if (*data == NULL) return -1;
+    } else if (PyObject_CheckBuffer(item)) {
+        if (PyObject_GetBuffer(item, view, PyBUF_SIMPLE) < 0) return -1;
+        *data = (const char*)view->buf;
+        *dataLen = view->len;
+    } else {
+        PyErr_Format(PyExc_TypeError,
+            "%s() argument must be str or a bytes-like object, not %.200s",
+            method, Py_TYPE(item)->tp_name);
+        return -1;
+    }
+
+    return 0;
+}
+
+
 /* Add an element. Registered as METH_O: the element is passed directly
  * rather than in an argument tuple, which avoids the tuple allocation and
- * format string parsing on every call. Accepts bytes, str (hashed as UTF-8)
- * and any other object exporting a contiguous buffer. */
+ * format string parsing on every call. */
 static PyObject* HyperLogLog_add(HyperLogLog* self, PyObject* item)
 {
     const char* data;
@@ -640,27 +671,10 @@ static PyObject* HyperLogLog_add(HyperLogLog* self, PyObject* item)
     uint64_t hash, index, newFsb;
     Py_buffer view;
 
-    view.obj = NULL; /* Only set when the buffer protocol path is taken */
-
-    if (PyBytes_Check(item)) {
-        data = PyBytes_AS_STRING(item);
-        dataLen = PyBytes_GET_SIZE(item);
-    } else if (PyUnicode_Check(item)) {
-        data = PyUnicode_AsUTF8AndSize(item, &dataLen);
-        if (data == NULL) return NULL;
-    } else if (PyObject_CheckBuffer(item)) {
-        if (PyObject_GetBuffer(item, &view, PyBUF_SIMPLE) < 0) return NULL;
-        data = (const char*)view.buf;
-        dataLen = view.len;
-    } else {
-        PyErr_Format(PyExc_TypeError,
-            "add() argument must be str or a bytes-like object, not %.200s",
-            Py_TYPE(item)->tp_name);
-        return NULL;
-    }
+    if (getHashInput(item, "add", &data, &dataLen, &view) < 0) return NULL;
 
     hash = MurmurHash64A((void*)data, dataLen, self->seed);
-    PyBuffer_Release(&view); /* No-op when view.obj is NULL */
+    PyBuffer_Release(&view);
 
     index = (hash >> (64 - self->p)); /* Use the first p bits as an index */
     newFsb = hash << self->p; /* Remove the first p bits */
@@ -728,14 +742,17 @@ static PyObject* HyperLogLog_cardinality(HyperLogLog* self)
 
 
 /* Get a Murmur64A hash of a string, buffer or bytes object. */
-static PyObject* HyperLogLog_hash(HyperLogLog* self, PyObject* args)
+static PyObject* HyperLogLog_hash(HyperLogLog* self, PyObject* item)
 {
     const char* data;
     Py_ssize_t dataLen;
+    Py_buffer view;
 
-    if (!PyArg_ParseTuple(args, "s#", &data, &dataLen)) return NULL;
+    if (getHashInput(item, "hash", &data, &dataLen, &view) < 0) return NULL;
 
     uint64_t hash = MurmurHash64A((void*) data, dataLen, self->seed);
+    PyBuffer_Release(&view);
+
     return Py_BuildValue("K", hash);
 }
 
@@ -1216,7 +1233,7 @@ static PyMethodDef HyperLogLog_methods[] = {
     {"intersection_cardinality", (PyCFunction)HyperLogLog_intersection_cardinality, METH_VARARGS,
      "Estimate the intersection cardinality with another HyperLogLog using Ertl's JMLE method."
     },
-    {"hash", (PyCFunction)HyperLogLog_hash, METH_VARARGS,
+    {"hash", (PyCFunction)HyperLogLog_hash, METH_O,
      "Get a MurmurHash64A hash."
     },
     {"seed", (PyCFunction)HyperLogLog_seed, METH_NOARGS,
