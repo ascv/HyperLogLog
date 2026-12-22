@@ -49,12 +49,21 @@ Changelog
   registers are allocated up front (96 MiB for `p=27`). Sparse HyperLogLogs of
   this size that were pickled in 3.x can't be loaded, because their registers
   were already wrong (see bug fixes).
+* The pickle format has changed. Objects pickled in 3.x can be loaded, but
+  objects pickled in 4.0 can't be loaded in 3.x. A sparse `HyperLogLog` from
+  3.x becomes dense when loaded, because it lacks the extra hash bits that
+  sparse representation now stores. Its registers and estimate are the same.
 * Unpickling now validates the pickled state and raises `ValueError` or
-  `TypeError` if it does not describe a valid `HyperLogLog`. Objects pickled
-  in 3.0 load as before.
+  `TypeError` if it does not describe a valid `HyperLogLog`.
+* Estimates of sparse HyperLogLogs differ from 3.x (see below). Merging a dense
+  `HyperLogLog` into a sparse one always makes it dense.
 
 **New features:**
 
+* Estimates are nearly exact while a `HyperLogLog` is sparse. Sparse
+  representation now stores 26 bits of each hash instead of a register index,
+  still using 4 bytes per entry. With `p=12` the typical error for up to 768
+  elements is about 0.01%, down from 1.1%.
 * Added `add_many(iterable)` for adding every element of an iterable in one
   call. This is about twice as fast as calling `add()` in a loop on a list.
 * `add()` and `hash()` now also accept `bytearray`, `memoryview` and other
@@ -69,8 +78,12 @@ Changelog
 * `add()` and `hash()` take their argument directly instead of parsing an
   argument tuple. Calling `add()` in a loop is 2-3x faster.
 
+* Pickles store registers as bytes instead of a list of integers, which makes
+  them smaller and faster to write and load.
+
 **Bug fixes:**
 
+* Fixed `max_sparse_list_size=1` writing past the end of an empty buffer.
 * Fixed a register value of 65 being produced when every hashed bit after
   the register index was zero. In dense representation this overwrote the
   neighbouring register and wrote past the end of the register histogram;
@@ -292,13 +305,21 @@ Note that objects objects must have the same `p` value:
 Register representation
 -----------------------
 
-Registers are stored using both sparse and dense representation. Originally
-all registers are initialized to zero. However storing all these zeroes
-individually is wasteful. Inspired by the sorted linked list approach in [3],
-a sorted dynamic array of packed 4-byte entries is used to store only registers
-that have been set (e.g. have a non-zero value). When the array's allocated
-memory would exceed the equivalent dense storage, the `HyperLogLog` switches
-to dense representation where registers are stored individually using 6 bits.
+A `HyperLogLog` uses either sparse or dense representation. Originally all
+registers are initialized to zero. However storing all these zeroes
+individually is wasteful. Inspired by [3] and [4], a sparse `HyperLogLog`
+stores a sorted array of 4-byte hash tokens, one for each element, which hold
+the first 26 bits of the hash and the position of the first set bit after them.
+
+Two elements rarely have the same 26 bits, so counting tokens gives a nearly
+exact estimate. The registers can be derived from the tokens, so methods such
+as `get_register()` and `merge()` work the same in both representations.
+
+When the tokens would take more memory than dense storage, the `HyperLogLog`
+switches to dense representation where registers are stored individually using 6
+bits. This happens after `3 * 2^p / 16` elements, for example 768 elements for
+`p=12` and 3072 for `p=14`. From then on the estimate has the usual error of
+about `1.04 / sqrt(2^p)`.
 
 Sparse representation is only used when `p` is 26 or less.
 
@@ -334,3 +355,6 @@ References
 [3] S. Heule, M. Nunkesser, A. Hall. "HyperLogLog in Practice: Algorithmic
     Engineering of a State of the Art Cardinality Estimation Algorithm,"
     Proceedings of the EDBT 2013 Conference, ACM, Genoa March 2013.
+
+[4] O. Ertl, "ExaLogLog: Space-Efficient and Practical Approximate Distinct
+    Counting up to the Exa-Scale," arXiv:2402.13726 [cs], 2024.

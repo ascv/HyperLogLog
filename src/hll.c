@@ -13,21 +13,24 @@
 #include "structmember.h"
 #include "../lib/murmur2.h"
 
-/* Packed sparse entry: bits 31..6 = register index, bits 5..0 = fsb value.
- * Supports p up to 26. Each entry is 4 bytes instead of 16. */
+/* A sparse entry is a 32 bit hash token: bits 31..6 hold the first 26 bits of
+ * the hash and bits 5..0 the position of the first set bit in the rest. */
 typedef uint32_t SparseEntry;
 
 #define SPARSE_INDEX(e) ((uint32_t)(e) >> 6)
 #define SPARSE_FSB(e)   ((uint8_t)((e) & 0x3F))
-/* Largest p whose register indexes fit in the 26 index bits of an entry */
-#define SPARSE_MAX_P 26
 #define SPARSE_ENTRY(idx, fsb) (((uint32_t)(idx) << 6) | ((uint32_t)(fsb) & 0x3F))
+
+/* Number of index bits in a token. Also the largest p that can be sparse,
+ * since the register index is taken from these bits. */
+#define TOKEN_BITS 26
+#define TOKEN_MAX_FSB (64 - TOKEN_BITS + 1)
 
 typedef struct {
     PyObject_HEAD
     uint8_t* registers; /* Densely encoded registers */
     unsigned short p; /* 2^p = number of registers */
-    uint64_t * histogram; /* Register histogram */
+    uint64_t * histogram; /* Register histogram, only kept up to date when dense */
     uint64_t seed; /* MurmurHash64A seed */
     uint64_t size; /* Number of registers */
     uint64_t cache; /* Cached cardinality estimate */
@@ -36,7 +39,7 @@ typedef struct {
     bool isSparse; /* If sparse encoding is currently in use */
 
     /* Fields used for sparse representation */
-    SparseEntry* sparseRegisters; /* Sorted array of non-zero registers */
+    SparseEntry* sparseRegisters; /* Sorted array of hash tokens */
     SparseEntry* sparseBuffer; /* Temporary buffer of entries to be merged */
     uint64_t sparseCount; /* Number of entries in the sorted array */
     uint64_t sparseCapacity; /* Allocated capacity of the sorted array */
@@ -116,41 +119,40 @@ static inline void setDenseRegister(uint64_t m, uint8_t n, uint8_t* regs)
 
 /* ========================== Sparse representation ======================== */
 /*
- * When a HyperLogLog is created its register values are initialized to zero.
- * Because the registers share the same value it is inefficient to store
- * them individually. Instead only non-zero registers are stored in a sorted
- * dynamic array of packed 32-bit entries. Each entry encodes a register index
- * and its value into a single uint32_t:
+ * A HyperLogLog that has seen few elements stores a hash token for each one
+ * instead of its registers. A token is a 32 bit integer that keeps the first
+ * 26 bits of the hash and the position of the first set bit (fsb) after them:
  *
  *     +--------------------------------+
  *     | index (bits 31..6) | fsb (5..0)|
  *     +--------------------------------+
  *
- * For example the registers
+ * This is the information a HyperLogLog with p = 26 would keep. It has two
+ * uses. First, two elements rarely have the same 26 bit index, so counting
+ * tokens gives a far better estimate than 2^p registers can. Second, the
+ * registers for any p <= 26 can be derived from the tokens. The register
+ * index is the first p of the 26 bits:
  *
- *     +-+-+-+-+-+-+-+-+
- *     |0|3|0|0|1|1|0|2|
- *     +-+-+-+-+-+-+-+-+
+ *     26 bit index:  | register index (p bits) | rest (26 - p bits) |
  *
- * are represented with the following sorted array:
+ * and the register value is the position of the first set bit in the rest, or
+ * 26 - p + fsb if the rest is all zeros. See tokenRegister().
  *
- *     +-----+-----+-----+-----+
- *     | 1,3 | 4,1 | 5,1 | 7,2 |
- *     +-----+-----+-----+-----+
- *       [0]   [1]   [2]   [3]
- *
- * Because the array is sorted by index, individual registers can be looked
- * up using binary search in O(log n). The array grows dynamically, doubling
- * in capacity when more space is needed via realloc.
+ * Tokens are stored in a dynamic array sorted by index, with one token per
+ * index. If two tokens share an index the one with the highest fsb is kept.
+ * The tokens that share a register are adjacent, and the first one has the
+ * most leading zeros in the rest, so it alone determines the register value.
  *
  * To avoid an O(n) insertion into the sorted array every time add() is
  * called, a temporary buffer collects new entries. When the buffer is full
  * it is sorted and merged into the main array in one pass. Because both
  * the array and buffer are sorted this merge runs in O(n + k) time.
  *
- * Eventually the sparse array's allocated memory approaches that of the
- * dense representation. When the capacity would exceed the dense size in
- * bytes, the HyperLogLog switches to dense representation.
+ * A HyperLogLog switches to dense representation when its tokens would take
+ * more memory than the dense registers. This depends only on the number of
+ * tokens, and every method that reads the sketch empties the buffer first, so
+ * the representation (and with it the estimate) depends on which elements
+ * were added but not on their order or on how they were merged.
  */
 
 
@@ -173,90 +175,6 @@ int compareEntries(const void* a, const void* b) {
 }
 
 
-/* Merges the temporary buffer into the sorted register array. Both sequences
- * are sorted, so the merge runs in a single backwards pass. */
-void flushRegisterBuffer(HyperLogLog* self)
-{
-    uint64_t i, j, w, bufCount, needed, newCap, dupes;
-
-    if (self->bufferSize == 0) return;
-
-    /* Sort buffer by index ascending, fsb descending for same index */
-    qsort(self->sparseBuffer, self->bufferSize, sizeof(SparseEntry), compareEntries);
-
-    /* Deduplicate buffer: keep only the first entry per index (highest fsb) */
-    bufCount = 1;
-    for (i = 1; i < self->bufferSize; i++) {
-        if (SPARSE_INDEX(self->sparseBuffer[i]) != SPARSE_INDEX(self->sparseBuffer[bufCount - 1])) {
-            self->sparseBuffer[bufCount] = self->sparseBuffer[i];
-            bufCount++;
-        }
-    }
-
-    /* Ensure capacity for the merge */
-    needed = self->sparseCount + bufCount;
-    if (needed > self->sparseCapacity) {
-        newCap = self->sparseCapacity ? self->sparseCapacity : 32;
-        while (newCap < needed) newCap *= 2;
-        self->sparseRegisters = (SparseEntry*)realloc(
-            self->sparseRegisters, newCap * sizeof(SparseEntry));
-        self->sparseCapacity = newCap;
-    }
-
-    /* Backwards merge: walk both sorted sequences from the end and write
-     * into the tail of sparseRegisters. This is safe because the write
-     * position is always >= the read position in the existing array. */
-    i = self->sparseCount; /* read cursor for existing entries */
-    j = bufCount;          /* read cursor for buffer entries */
-    w = needed;            /* write cursor */
-    dupes = 0;
-
-    while (i > 0 && j > 0) {
-        uint32_t regIdx = SPARSE_INDEX(self->sparseRegisters[i - 1]);
-        uint32_t bufIdx = SPARSE_INDEX(self->sparseBuffer[j - 1]);
-
-        if (regIdx > bufIdx) {
-            self->sparseRegisters[--w] = self->sparseRegisters[--i];
-        } else if (regIdx < bufIdx) {
-            /* New entry from buffer */
-            self->sparseRegisters[--w] = self->sparseBuffer[--j];
-            self->histogram[0]--;
-            self->histogram[SPARSE_FSB(self->sparseRegisters[w])]++;
-        } else {
-            /* Duplicate index: take the max fsb */
-            --i; --j; --w;
-            uint8_t bufFsb = SPARSE_FSB(self->sparseBuffer[j]);
-            uint8_t regFsb = SPARSE_FSB(self->sparseRegisters[i]);
-            if (bufFsb > regFsb) {
-                self->histogram[regFsb]--;
-                self->histogram[bufFsb]++;
-                self->sparseRegisters[w] = SPARSE_ENTRY(regIdx, bufFsb);
-            } else {
-                self->sparseRegisters[w] = self->sparseRegisters[i];
-            }
-            dupes++;
-        }
-    }
-
-    /* Copy remaining buffer entries */
-    while (j > 0) {
-        self->sparseRegisters[--w] = self->sparseBuffer[--j];
-        self->histogram[0]--;
-        self->histogram[SPARSE_FSB(self->sparseRegisters[w])]++;
-    }
-
-    /* Close the gap left by duplicates. Untouched entries sit at 0..i-1,
-     * merged entries sit at w..needed-1. Shift them together. */
-    if (w > i) {
-        memmove(self->sparseRegisters + i, self->sparseRegisters + w,
-                (needed - w) * sizeof(SparseEntry));
-    }
-
-    self->sparseCount = needed - dupes;
-    self->bufferSize = 0;
-}
-
-
 /* Gets the number of bytes needed to store size registers of 6 bits each,
  * plus one byte of padding. size is a power of 2 and at least 4. Dividing
  * first keeps the result from overflowing for the largest sizes. */
@@ -266,26 +184,154 @@ static inline uint64_t denseSize(uint64_t size)
 }
 
 
-/* Transforms a HyperLogLog from sparse to dense representation.
- * Returns 0 on success, -1 on allocation failure (sets MemoryError). */
-int transformToDense(HyperLogLog* self) {
-    uint64_t bytes = denseSize(self->size);
-    self->registers = (uint8_t*)calloc(bytes, sizeof(uint8_t));
+/* Merges a sorted array of count tokens with unique indexes into the sorted
+ * token array, in a single backwards pass. The tokens must not be part of the
+ * token array itself. Returns 0 on success, -1 on allocation failure (sets
+ * MemoryError). */
+static int mergeTokens(HyperLogLog* self, const SparseEntry* tokens, uint64_t count)
+{
+    uint64_t needed = self->sparseCount + count;
 
-    if (self->registers == NULL) {
+    if (needed > self->sparseCapacity) {
+        uint64_t newCap = self->sparseCapacity ? self->sparseCapacity : 32;
+        uint64_t limit = denseSize(self->size)/sizeof(SparseEntry);
+
+        while (newCap < needed) newCap *= 2;
+
+        /* More tokens than this only fit until the switch to dense */
+        if (newCap > limit) newCap = needed > limit ? needed : limit;
+
+        SparseEntry* resized = (SparseEntry*)realloc(
+            self->sparseRegisters, newCap * sizeof(SparseEntry));
+
+        if (resized == NULL) {
+            PyErr_NoMemory();
+            return -1;
+        }
+
+        self->sparseRegisters = resized;
+        self->sparseCapacity = newCap;
+    }
+
+    /* Walk both sorted sequences from the end and write into the tail of the
+     * array. This is safe because the write position is always >= the read
+     * position in the existing tokens. */
+    SparseEntry* array = self->sparseRegisters;
+    uint64_t i = self->sparseCount; /* read cursor for existing tokens */
+    uint64_t j = count;             /* read cursor for new tokens */
+    uint64_t w = needed;            /* write cursor */
+
+    while (i > 0 && j > 0) {
+        uint32_t oldIdx = SPARSE_INDEX(array[i - 1]);
+        uint32_t newIdx = SPARSE_INDEX(tokens[j - 1]);
+
+        if (oldIdx > newIdx) {
+            array[--w] = array[--i];
+        } else if (oldIdx < newIdx) {
+            array[--w] = tokens[--j];
+        } else {
+            /* The indexes are equal, so the larger token has the larger fsb */
+            --i; --j;
+            array[--w] = array[i] > tokens[j] ? array[i] : tokens[j];
+        }
+    }
+
+    while (j > 0) array[--w] = tokens[--j];
+
+    /* Close the gap left by duplicates. Untouched tokens sit at 0..i-1,
+     * merged tokens sit at w..needed-1. Shift them together. */
+    if (w > i) {
+        memmove(array + i, array + w, (needed - w) * sizeof(SparseEntry));
+    }
+
+    self->sparseCount = needed - (w - i);
+    return 0;
+}
+
+
+/* Gets the register index and value that a token stands for. */
+static inline void tokenRegister(HyperLogLog* self, SparseEntry token,
+    uint64_t* index, uint8_t* fsb)
+{
+    unsigned restBits = TOKEN_BITS - self->p;
+    uint64_t rest = SPARSE_INDEX(token) & ((1UL << restBits) - 1);
+
+    *index = SPARSE_INDEX(token) >> restBits;
+
+    if (rest != 0) {
+        *fsb = (uint8_t)(clz(rest) - (64 - restBits) + 1);
+    } else {
+        *fsb = (uint8_t)(restBits + SPARSE_FSB(token));
+    }
+}
+
+
+/* Iterates over the non-zero registers in order of their index. *pos is the
+ * position in the token array and must start at 0. Returns false when there
+ * are no more registers. The buffer must be empty. */
+static inline bool nextSparseRegister(HyperLogLog* self, uint64_t* pos,
+    uint64_t* index, uint8_t* fsb)
+{
+    unsigned restBits = TOKEN_BITS - self->p;
+
+    if (*pos >= self->sparseCount) return false;
+
+    tokenRegister(self, self->sparseRegisters[*pos], index, fsb);
+
+    /* The first token of a register has its value, so skip the others */
+    do {
+        ++*pos;
+    } while (*pos < self->sparseCount &&
+             SPARSE_INDEX(self->sparseRegisters[*pos]) >> restBits == *index);
+
+    return true;
+}
+
+
+/* Counts the registers that hold each value. The buffer must be empty. */
+static void getHistogram(HyperLogLog* self, uint64_t* histogram)
+{
+    if (!self->isSparse) {
+        memcpy(histogram, self->histogram, 65 * sizeof(uint64_t));
+        return;
+    }
+
+    uint64_t pos = 0, index;
+    uint8_t fsb;
+
+    memset(histogram, 0, 65 * sizeof(uint64_t));
+    histogram[0] = self->size;
+
+    while (nextSparseRegister(self, &pos, &index, &fsb)) {
+        histogram[0]--;
+        histogram[fsb]++;
+    }
+}
+
+
+/* Transforms a HyperLogLog from sparse to dense representation. The buffer
+ * must be empty. Returns 0 on success, -1 on allocation failure (sets
+ * MemoryError). */
+static int transformToDense(HyperLogLog* self) {
+    uint64_t bytes = denseSize(self->size);
+    uint64_t pos = 0, index;
+    uint8_t fsb;
+    uint8_t* registers = (uint8_t*)calloc(bytes, sizeof(uint8_t));
+
+    if (registers == NULL) {
         char msg[128];
         snprintf(msg, sizeof(msg), "Failed to allocate %lu bytes.", bytes);
         PyErr_SetString(PyExc_MemoryError, msg);
         return -1;
     }
 
-    flushRegisterBuffer(self);
+    getHistogram(self, self->histogram);
 
-    for (uint64_t i = 0; i < self->sparseCount; i++) {
-        setDenseRegister(SPARSE_INDEX(self->sparseRegisters[i]),
-                         SPARSE_FSB(self->sparseRegisters[i]),
-                         self->registers);
+    while (nextSparseRegister(self, &pos, &index, &fsb)) {
+        setDenseRegister(index, fsb, registers);
     }
+
+    self->registers = registers;
 
     free(self->sparseRegisters);
     self->sparseRegisters = NULL;
@@ -296,103 +342,146 @@ int transformToDense(HyperLogLog* self) {
     self->sparseBuffer = NULL;
 
     self->isSparse = 0;
+    self->isCached = 0;
 
     return 0;
 }
 
 
-/* Gets the register value at the specified index using binary search. */
-static inline uint64_t
-getSparseRegister(HyperLogLog* self, uint64_t index)
+/* Switches to dense representation if the tokens take more memory than the
+ * dense registers would. The buffer must be empty. Returns 0 on success, -1
+ * on failure (sets an exception). */
+static inline int limitTokens(HyperLogLog* self)
 {
-    uint64_t lo, hi, mid;
-
-    if (self->bufferSize > 0) {
-        flushRegisterBuffer(self);
+    if (self->sparseCount * sizeof(SparseEntry) >= denseSize(self->size)) {
+        return transformToDense(self);
     }
 
-    lo = 0;
-    hi = self->sparseCount;
+    return 0;
+}
 
-    while (lo < hi) {
-        mid = lo + (hi - lo) / 2;
-        uint32_t midIdx = SPARSE_INDEX(self->sparseRegisters[mid]);
-        if (midIdx < index) {
-            lo = mid + 1;
-        } else if (midIdx > index) {
-            hi = mid;
-        } else {
-            return SPARSE_FSB(self->sparseRegisters[mid]);
+
+/* Empties the temporary buffer into the token array. Must be called before
+ * reading a sketch. This can switch the HyperLogLog to dense representation,
+ * so check isSparse afterwards. Does nothing if the HyperLogLog is dense.
+ * Returns 0 on success, -1 on failure (sets an exception). */
+static int flushBuffer(HyperLogLog* self)
+{
+    if (!self->isSparse || self->bufferSize == 0) return 0;
+
+    SparseEntry* buffer = self->sparseBuffer;
+    uint64_t count = 1;
+
+    /* Sort by index ascending, fsb descending for same index */
+    qsort(buffer, self->bufferSize, sizeof(SparseEntry), compareEntries);
+
+    /* Keep only the first entry per index (highest fsb) */
+    for (uint64_t i = 1; i < self->bufferSize; i++) {
+        if (SPARSE_INDEX(buffer[i]) != SPARSE_INDEX(buffer[count - 1])) {
+            buffer[count++] = buffer[i];
         }
     }
 
-    return 0;
+    self->bufferSize = count;
+
+    if (mergeTokens(self, buffer, count) < 0) return -1;
+
+    self->bufferSize = 0;
+
+    return limitTokens(self);
 }
 
 
-/* Sets a sparse register. This function does not set the register immediately
- * but instead adds it to the temporary buffer. Register updates will occur
- * when the buffer is next cleared. */
-static inline void setSparseRegister(HyperLogLog* self, uint64_t index, uint8_t fsb)
+/* Gets the register value at the specified index using binary search. The
+ * buffer must be empty. */
+static inline uint64_t
+getSparseRegister(HyperLogLog* self, uint64_t index)
 {
-    /* Add an element to the buffer if there is room */
-    if (self->bufferSize < self->maxBufferSize) {
-        self->sparseBuffer[self->bufferSize] = SPARSE_ENTRY(index, fsb);
-        self->bufferSize++;
+    unsigned restBits = TOKEN_BITS - self->p;
+    uint64_t lo = 0;
+    uint64_t hi = self->sparseCount;
+
+    /* Find the first token at or after the start of the register */
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+
+        if (SPARSE_INDEX(self->sparseRegisters[mid]) < index << restBits) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
 
-    /* Otherwise flush the buffer and then add */
-    else {
-        flushRegisterBuffer(self);
-        self->bufferSize = 1;
-        self->sparseBuffer[0] = SPARSE_ENTRY(index, fsb);
+    if (lo < self->sparseCount) {
+        uint64_t tokenIndex;
+        uint8_t fsb;
+
+        tokenRegister(self, self->sparseRegisters[lo], &tokenIndex, &fsb);
+        if (tokenIndex == index) return fsb;
     }
+
+    return 0;
 }
 
 
 /* ====================== HyperLogLog object methods ======================= */
 
 
-/* Set a HyperLogLog register. This is a convenience function intended to make
- * register updates representation agnostic. */
-static inline int setRegister(HyperLogLog* self, uint64_t index, uint8_t newFsb) {
+/* Raises a dense register to newFsb if it holds a smaller value. */
+static inline void updateDenseRegister(HyperLogLog* self, uint64_t index, uint8_t newFsb)
+{
+    uint64_t fsb = getDenseRegister(index, self->registers);
+
+    if (newFsb > fsb) {
+        setDenseRegister(index, newFsb, self->registers);
+        self->histogram[newFsb] += 1; /* Increment the new count */
+        self->isCached = 0;
+
+        /* The register held fsb, so the histogram counts it there */
+        assert(self->histogram[fsb] > 0);
+        self->histogram[fsb] -= 1;
+    }
+}
+
+
+/* Get the register value for a hash: the position of the first set bit in
+ * the 64 - p bits that follow the index bits, counting from 1.
+ *
+ * When all of those bits are zero the value is 64 - p + 1, the largest a
+ * register can hold. The sentinel bit placed just below them enforces this.
+ * Without it clz() would count on into the p bits vacated by the shift and
+ * return up to 65, which does not fit in a 6 bit register. */
+static inline uint64_t hashRank(uint64_t hash, uint64_t p)
+{
+    uint64_t rest = (hash << p) | (1ULL << (p - 1));
+    return (uint64_t)clz(rest) + 1;
+}
+
+
+/* Update the sketch with the hash of an element. Returns 0 on success, -1 on
+ * failure (sets an exception). */
+static inline int addHash(HyperLogLog* self, uint64_t hash)
+{
     self->added++; /* Increment method call counter */
 
+    if (self->isSparse && self->bufferSize == self->maxBufferSize) {
+        if (flushBuffer(self) < 0) return -1; /* May switch to dense */
+    }
+
     if (self->isSparse) {
-        setSparseRegister(self, index, newFsb);
-
-        /* Switch to dense when the sparse array allocation exceeds
-         * the dense representation size. This triggers right after a
-         * buffer flush doubles the capacity past the threshold. */
-        uint64_t denseBytes = denseSize(self->size);
-        if (self->sparseCapacity * sizeof(SparseEntry) >= denseBytes) {
-            if (transformToDense(self) < 0) {
-                return -1;
-            }
-        }
-
+        self->sparseBuffer[self->bufferSize++] = SPARSE_ENTRY(
+            hash >> (64 - TOKEN_BITS), hashRank(hash, TOKEN_BITS));
         self->isCached = 0;
     } else {
-        uint64_t fsb = getDenseRegister(index, self->registers);
-
-        if (newFsb > fsb) {
-            setDenseRegister(index, (uint8_t)newFsb, self->registers);
-            self->histogram[newFsb] += 1; /* Increment the new count */
-            self->isCached = 0;
-
-            /* The register held fsb, so the histogram counts it there */
-            assert(self->histogram[fsb] > 0);
-            self->histogram[fsb] -= 1;
-
-            return 1;
-        }
+        updateDenseRegister(self, hash >> (64 - self->p),
+            (uint8_t)hashRank(hash, self->p));
     }
 
     return 0;
 }
 
 
-/* Gets the a register value by index */
+/* Gets the register value by index */
 static PyObject* HyperLogLog_get_register(HyperLogLog* self, PyObject* args)
 {
     unsigned long index;
@@ -400,6 +489,8 @@ static PyObject* HyperLogLog_get_register(HyperLogLog* self, PyObject* args)
 
     if (!PyArg_ParseTuple(args, "k", &index)) return NULL;
     if (!isValidIndex(index, self->size)) return NULL;
+
+    if (flushBuffer(self) < 0) return NULL;
 
     if (self->isSparse) {
         fsb = getSparseRegister(self, index);
@@ -415,6 +506,8 @@ static PyObject* HyperLogLog_get_register(HyperLogLog* self, PyObject* args)
  * Each byte is one register value (0-63). */
 static PyObject* HyperLogLog_registers(HyperLogLog* self)
 {
+    if (flushBuffer(self) < 0) return NULL;
+
     uint64_t size = self->size;
     PyObject* result = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)size);
     if (result == NULL) return NULL;
@@ -422,16 +515,14 @@ static PyObject* HyperLogLog_registers(HyperLogLog* self)
     uint8_t* buf = (uint8_t*)PyBytes_AS_STRING(result);
 
     if (self->isSparse) {
-        if (self->bufferSize > 0) {
-            flushRegisterBuffer(self);
-        }
+        uint64_t pos = 0, index;
+        uint8_t fsb;
 
-        /* Initialize all registers to zero */
+        /* Initialize all registers to zero, then fill in the others */
         memset(buf, 0, size);
 
-        /* Walk the sorted array and fill in non-zero registers */
-        for (uint64_t i = 0; i < self->sparseCount; i++) {
-            buf[SPARSE_INDEX(self->sparseRegisters[i])] = SPARSE_FSB(self->sparseRegisters[i]);
+        while (nextSparseRegister(self, &pos, &index, &fsb)) {
+            buf[index] = fsb;
         }
     } else {
         /* Unpack 6-bit dense registers */
@@ -469,11 +560,16 @@ static PyObject* HyperLogLog__get_meta(HyperLogLog* self, PyObject* args)
 /* Gets a histogram of first set bit positions as a list of ints. */
 static PyObject* HyperLogLog__histogram(HyperLogLog* self)
 {
+    uint64_t counts[65];
+
+    if (flushBuffer(self) < 0) return NULL;
+    getHistogram(self, counts);
+
     PyObject* histogram = PyList_New(65);
+    if (histogram == NULL) return NULL;
 
     for (int i = 0; i < 65; i++) {
-        PyObject* count = PyLong_FromUnsignedLongLong(self->histogram[i]);
-        PyList_SetItem(histogram, i, count);
+        PyList_SetItem(histogram, i, PyLong_FromUnsignedLongLong(counts[i]));
     }
 
     return histogram;
@@ -491,20 +587,6 @@ static void HyperLogLog_dealloc(HyperLogLog* self)
     }
 
     Py_TYPE(self)->tp_free((PyObject*) self);
-}
-
-
-/* Get the register value for a hash: the position of the first set bit in
- * the 64 - p bits that follow the index bits, counting from 1.
- *
- * When all of those bits are zero the value is 64 - p + 1, the largest a
- * register can hold. The sentinel bit placed just below them enforces this.
- * Without it clz() would count on into the p bits vacated by the shift and
- * return up to 65, which does not fit in a 6 bit register. */
-static inline uint64_t hashRank(uint64_t hash, uint64_t p)
-{
-    uint64_t rest = (hash << p) | (1ULL << (p - 1));
-    return (uint64_t)clz(rest) + 1;
 }
 
 
@@ -541,13 +623,13 @@ static inline int getHashInput(PyObject* item, const char* what,
 }
 
 
-/* Hash an element and update its register. Returns -1 on failure (sets an
- * exception) and a non-negative value otherwise. */
+/* Hash an element and add it. Returns 0 on success, -1 on failure (sets an
+ * exception). */
 static inline int addElement(HyperLogLog* self, PyObject* item, const char* what)
 {
     const char* data;
     Py_ssize_t dataLen;
-    uint64_t hash, index, newFsb;
+    uint64_t hash;
     Py_buffer view;
 
     if (getHashInput(item, what, &data, &dataLen, &view) < 0) return -1;
@@ -555,10 +637,7 @@ static inline int addElement(HyperLogLog* self, PyObject* item, const char* what
     hash = MurmurHash64A((void*)data, dataLen, self->seed);
     PyBuffer_Release(&view);
 
-    index = (hash >> (64 - self->p)); /* Use the first p bits as an index */
-    newFsb = hashRank(hash, self->p); /* First set bit in the remaining bits */
-
-    return setRegister(self, index, (uint8_t)newFsb);
+    return addHash(self, hash);
 }
 
 
@@ -641,9 +720,7 @@ static PyObject* HyperLogLog_add_range(HyperLogLog* self, PyObject* args)
     for (uint64_t i = 0; i < count; i++) {
         uint64_t val = start + i;
         uint64_t hash = MurmurHash64A((void*)&val, 8, self->seed);
-        uint64_t index = (hash >> (64 - self->p));
-        uint64_t newFsb = hashRank(hash, self->p);
-        if (setRegister(self, index, (uint8_t)newFsb) < 0) return NULL;
+        if (addHash(self, hash) < 0) return NULL;
     }
 
     Py_RETURN_NONE;
@@ -653,10 +730,22 @@ static PyObject* HyperLogLog_add_range(HyperLogLog* self, PyObject* args)
 /* Get a cardinality estimate */
 static PyObject* HyperLogLog_cardinality(HyperLogLog* self)
 {
+    if (flushBuffer(self) < 0) return NULL;
+
     if (self->isCached) {
         return Py_BuildValue("K", self->cache);
-    } else if (self->isSparse && self->bufferSize > 0) {
-        flushRegisterBuffer(self);
+    }
+
+    /* Estimate from the number of 26 bit indexes that occur among the tokens
+     * (linear counting). This corrects for elements that share an index. */
+    if (self->isSparse) {
+        double indexes = (double)(1UL << TOKEN_BITS);
+
+        self->cache = (uint64_t)round(
+            -indexes*log1p(-(double)self->sparseCount/indexes));
+        self->isCached = 1;
+
+        return Py_BuildValue("K", self->cache);
     }
 
     double alpha = 0.7213475;
@@ -784,7 +873,7 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
 
     self->histogram[0] = self->size; /* Set the zeroes count */
 
-    if (sparse && p <= SPARSE_MAX_P) {
+    if (sparse && p <= TOKEN_BITS) {
         self->isSparse = 1;
 
         if (maxSparseListSize > 0) {
@@ -811,11 +900,16 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
             if (maxDefaultSize < defaultSize) {
                 self->maxBufferSize = maxDefaultSize;
             } else {
-                self->maxBufferSize = defaultSize;
+                self->maxBufferSize = defaultSize > 0 ? defaultSize : 1;
             }
         }
 
         self->sparseBuffer = (SparseEntry*)malloc(sizeof(SparseEntry) * self->maxBufferSize);
+
+        if (self->sparseBuffer == NULL) {
+            PyErr_NoMemory();
+            return -1;
+        }
     } else {
         uint64_t bytes = denseSize(self->size);
         self->registers = (uint8_t*)calloc(bytes, sizeof(uint8_t));
@@ -824,90 +918,6 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
             char msg[128];
             snprintf(msg, sizeof(msg), "Failed to allocate %lu bytes. Use a smaller p.", bytes);
             PyErr_SetString(PyExc_MemoryError, msg);
-            return -1;
-        }
-    }
-
-    return 0;
-}
-
-
-/* Fast merge path when both sketches are sparse. Two-pointer walk over
- * sorted arrays: O(countA + countB) instead of O(2^p).
- * Returns 0 on success, -1 on error (sets Python exception). */
-static int mergeSparse(HyperLogLog* self, HyperLogLog* other)
-{
-    flushRegisterBuffer(self);
-    flushRegisterBuffer(other);
-
-    uint64_t countA = self->sparseCount;
-    uint64_t countB = other->sparseCount;
-    SparseEntry* A = self->sparseRegisters;
-    SparseEntry* B = other->sparseRegisters;
-
-    /* Worst case: all entries are disjoint */
-    uint64_t needed = countA + countB;
-    if (needed > self->sparseCapacity) {
-        uint64_t newCap = self->sparseCapacity ? self->sparseCapacity : 32;
-        while (newCap < needed) newCap *= 2;
-        self->sparseRegisters = (SparseEntry*)realloc(
-            self->sparseRegisters, newCap * sizeof(SparseEntry));
-        A = self->sparseRegisters;
-        self->sparseCapacity = newCap;
-    }
-
-    /* Backwards merge into tail of sparseRegisters (same technique as
-     * flushRegisterBuffer). Safe because write pos >= read pos. */
-    uint64_t i = countA;  /* read cursor for self */
-    uint64_t j = countB;  /* read cursor for other */
-    uint64_t w = needed;  /* write cursor */
-    uint64_t dupes = 0;
-
-    while (i > 0 && j > 0) {
-        uint32_t idxA = SPARSE_INDEX(A[i - 1]);
-        uint32_t idxB = SPARSE_INDEX(B[j - 1]);
-
-        if (idxA > idxB) {
-            A[--w] = A[--i];
-        } else if (idxA < idxB) {
-            /* New entry from other */
-            A[--w] = B[--j];
-            self->histogram[0]--;
-            self->histogram[SPARSE_FSB(A[w])]++;
-        } else {
-            /* Same index: take the max fsb */
-            --i; --j; --w;
-            uint8_t fsbA = SPARSE_FSB(A[i]);
-            uint8_t fsbB = SPARSE_FSB(B[j]);
-            if (fsbB > fsbA) {
-                self->histogram[fsbA]--;
-                self->histogram[fsbB]++;
-                A[w] = SPARSE_ENTRY(idxA, fsbB);
-            } else {
-                A[w] = A[i];
-            }
-            dupes++;
-        }
-    }
-
-    /* Copy remaining entries from other */
-    while (j > 0) {
-        A[--w] = B[--j];
-        self->histogram[0]--;
-        self->histogram[SPARSE_FSB(A[w])]++;
-    }
-
-    /* Close the gap left by duplicates */
-    if (w > i) {
-        memmove(A + i, A + w, (needed - w) * sizeof(SparseEntry));
-    }
-
-    self->sparseCount = needed - dupes;
-
-    /* Check if we should convert to dense */
-    uint64_t denseBytes = denseSize(self->size);
-    if (self->sparseCapacity * sizeof(SparseEntry) >= denseBytes) {
-        if (transformToDense(self) < 0) {
             return -1;
         }
     }
@@ -950,36 +960,37 @@ static PyObject* HyperLogLog_merge(HyperLogLog* self, PyObject* args)
 
     if (checkCompatible(self, otherHLL) < 0) return NULL;
 
-    self->isCached = 0;
+    if (self == otherHLL) Py_RETURN_NONE; /* Already contains itself */
 
-    /* Fast path: both sparse — two-pointer merge O(countA + countB) */
+    if (flushBuffer(self) < 0 || flushBuffer(otherHLL) < 0) return NULL;
+
     if (self->isSparse && otherHLL->isSparse) {
-        if (mergeSparse(self, otherHLL) < 0) return NULL;
+        self->isCached = 0;
+
+        if (mergeTokens(self, otherHLL->sparseRegisters, otherHLL->sparseCount) < 0 ||
+            limitTokens(self) < 0) {
+            return NULL;
+        }
     } else {
-        for (uint64_t i = 0; i < self->size; i++) {
-            uint64_t newVal;
-            uint64_t oldVal;
+        /* Tokens can't be derived from dense registers */
+        if (self->isSparse && transformToDense(self) < 0) return NULL;
 
-            if (self->isSparse) {
-                oldVal = getSparseRegister(self, i);
-            } else {
-                oldVal = getDenseRegister(i, self->registers);
+        uint64_t pos = 0, index;
+        uint8_t fsb;
+
+        if (otherHLL->isSparse) {
+            while (nextSparseRegister(otherHLL, &pos, &index, &fsb)) {
+                updateDenseRegister(self, index, fsb);
             }
-
-            if (otherHLL->isSparse) {
-                newVal = getSparseRegister(otherHLL, i);
-            } else {
-                newVal = getDenseRegister(i, otherHLL->registers);
-            }
-
-            if (oldVal < newVal) {
-                if (setRegister(self, i, (uint8_t)newVal) < 0) return NULL;
+        } else {
+            for (index = 0; index < self->size; index++) {
+                updateDenseRegister(self, index,
+                    (uint8_t)getDenseRegister(index, otherHLL->registers));
             }
         }
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 
@@ -1013,13 +1024,7 @@ static PyObject* HyperLogLog_intersection_cardinality(HyperLogLog* self, PyObjec
     q = 64 - p;
     m = self->size;
 
-    /* Flush sparse buffers before reading registers */
-    if (self->isSparse && self->bufferSize > 0) {
-        flushRegisterBuffer(self);
-    }
-    if (other->isSparse && other->bufferSize > 0) {
-        flushRegisterBuffer(other);
-    }
+    if (flushBuffer(self) < 0 || flushBuffer(other) < 0) return NULL;
 
     /* Stack-allocate joint histogram arrays */
     uint64_t c1[66] = {0};  /* Sketch A histogram */
@@ -1075,78 +1080,46 @@ static PyObject* HyperLogLog_new(PyTypeObject* type, PyObject*args, PyObject* kw
 /*
  * Serialization method to pickle a HyperLogLog object.
  *
- * HyperLogLog's are serialized using a single Python list. The first 7
- * elements are fields, the next 65 elements are the histogram, and the
- * remaining elements represent the registers. Let N be the total number of
- * elements in the list, then the serialization schema is:
+ * The state is a tuple:
  *
  *     Index  Description
  *     -----  -----------
- *     0      isSparse field
+ *     0      version of the state format (STATE_VERSION)
  *     1      added field
- *     2      sparseCount field
- *     3      isCached field
- *     4      cache field
- *     5      (reserved)
- *     6      (reserved)
- *     7-71   register histogram values
- *     72-N   register values, if sparse then pairs of the form (register
- *            index, register value) otherwise integers
+ *     2      isSparse field
+ *     3      bytes object with the tokens if sparse, otherwise the registers
+ *
+ * Tokens are stored as 32 bit little-endian integers in increasing order.
+ * Registers are stored in the 6 bit encoding described above, without the
+ * padding byte. Versions before 4.0 used a list, see setLegacyState().
  */
+#define STATE_VERSION 2
+
 static PyObject* HyperLogLog_reduce(HyperLogLog* self)
 {
-    PyObject* val;
-    PyObject* state;
-    uint64_t dumpSize;
+    PyObject* data;
+
+    if (flushBuffer(self) < 0) return NULL;
 
     if (self->isSparse) {
-        flushRegisterBuffer(self);
-        dumpSize = self->sparseCount + 65 + 7;
+        data = PyBytes_FromStringAndSize(NULL, self->sparseCount * 4);
+        if (data == NULL) return NULL;
+
+        uint8_t* out = (uint8_t*)PyBytes_AS_STRING(data);
+
+        for (uint64_t i = 0; i < self->sparseCount; i++) {
+            SparseEntry token = self->sparseRegisters[i];
+            for (int j = 0; j < 4; j++) *out++ = (uint8_t)(token >> 8*j);
+        }
     } else {
-        dumpSize = self->size + 65 + 7;
+        data = PyBytes_FromStringAndSize((char*)self->registers,
+            denseSize(self->size) - 1);
+        if (data == NULL) return NULL;
     }
 
-    state = PyList_New(dumpSize);
-    if (state == NULL) return NULL;
-
-    for (uint64_t i = 0; i < dumpSize; i++) {
-        val = Py_BuildValue("k", 0);
-        PyList_SetItem(state, i, val);
-    }
-
-    PyList_SetItem(state, 0, Py_BuildValue("k", (uint64_t)self->isSparse));
-    PyList_SetItem(state, 1, Py_BuildValue("k", self->added));
-    PyList_SetItem(state, 2, Py_BuildValue("k", self->sparseCount));
-    PyList_SetItem(state, 3, Py_BuildValue("k", self->isCached));
-    PyList_SetItem(state, 4, Py_BuildValue("k", self->cache));
-    PyList_SetItem(state, 5, Py_BuildValue("k", 0));
-    PyList_SetItem(state, 6, Py_BuildValue("k", 0)); /* reserved */
-
-    /* Set histogram values */
-    for (int i = 7; i < 72; i++) {
-        val = Py_BuildValue("k", self->histogram[i - 7]);
-        PyList_SetItem(state, i, val);
-    }
-
-    if (self->isSparse) { /* Handle sparse representation */
-        PyObject *pyList = NULL;
-
-        for (uint64_t j = 0; j < self->sparseCount; j++) {
-            pyList = PyList_New(2);
-            PyList_SetItem(pyList, 0, Py_BuildValue("k", (unsigned long)SPARSE_INDEX(self->sparseRegisters[j])));
-            PyList_SetItem(pyList, 1, Py_BuildValue("k", (unsigned long)SPARSE_FSB(self->sparseRegisters[j])));
-            PyList_SetItem(state, 72 + j, pyList);
-        }
-    } else { /* Handle dense representation */
-        for (uint64_t i = 72; i < self->size + 72; i++) {
-            val = Py_BuildValue("k", getDenseRegister(i - 72, self->registers));
-            PyList_SetItem(state, i, val);
-        }
-    }
-
-    PyObject* args = Py_BuildValue("(iKi)", (int)self->p,
-        (unsigned long long)self->seed, (int)self->isSparse);
-    return Py_BuildValue("(ONN)", Py_TYPE(self), args, state);
+    return Py_BuildValue("(O(iKi)(iKiN))", Py_TYPE(self),
+        (int)self->p, (unsigned long long)self->seed, (int)self->isSparse,
+        STATE_VERSION, (unsigned long long)self->added, (int)self->isSparse, data);
 }
 
 
@@ -1157,12 +1130,11 @@ static PyObject* HyperLogLog_seed(HyperLogLog* self)
 }
 
 
-/* Reads element i of a state list as an unsigned integer. The caller must
- * have checked that i is in range. Returns 0 on success, -1 on failure (sets
- * an exception). */
-static int getStateValue(PyObject* list, Py_ssize_t i, uint64_t* value)
+/* Reads an unsigned integer. Returns 0 on success, -1 on failure (sets an
+ * exception). */
+static int getStateValue(PyObject* item, uint64_t* value)
 {
-    unsigned long long v = PyLong_AsUnsignedLongLong(PyList_GET_ITEM(list, i));
+    unsigned long long v = PyLong_AsUnsignedLongLong(item);
 
     if (v == (unsigned long long)-1 && PyErr_Occurred()) return -1;
 
@@ -1171,132 +1143,266 @@ static int getStateValue(PyObject* list, Py_ssize_t i, uint64_t* value)
 }
 
 
-/* De-serialization method used to restore pickled objects.
- *
- * The state is validated in full before the object is modified, so a state
- * that is rejected leaves the object as it was. The serialized histogram
- * (elements 7-71) and cardinality cache (elements 3-4) are not loaded: the
- * histogram is rebuilt from the registers so that the two always agree, and
- * the estimate is recomputed on the next call to cardinality(). */
-static PyObject* HyperLogLog_set_state(HyperLogLog* self, PyObject* state)
+/* Replaces the contents of a HyperLogLog with tokens or dense registers. Takes
+ * ownership of the array; pass NULL for the other one. The HyperLogLog must
+ * have a buffer if tokens are passed. histogram is only used with registers. */
+static void replaceContents(HyperLogLog* self, SparseEntry* tokens, uint64_t count,
+    uint8_t* registers, const uint64_t* histogram, uint64_t added)
 {
-    PyObject* dump;
-    uint64_t isSparse, added, sparseCount, val;
-    uint64_t histogram[65] = {0};
-    uint64_t maxFsb = 64 - self->p + 1; /* Largest valid register value */
+    free(self->sparseRegisters);
+    free(self->registers);
 
-    if (!PyArg_ParseTuple(state, "O:setstate", &dump)) return NULL;
+    self->sparseRegisters = tokens;
+    self->sparseCount = count;
+    self->sparseCapacity = count;
+    self->bufferSize = 0;
+    self->registers = registers;
 
-    if (!PyList_Check(dump)) {
-        PyErr_SetString(PyExc_TypeError, "state must be a list");
-        return NULL;
+    if (registers != NULL) {
+        free(self->sparseBuffer);
+        self->sparseBuffer = NULL;
+        self->isSparse = 0;
+        memcpy(self->histogram, histogram, 65 * sizeof(uint64_t));
     }
 
-    if (PyList_GET_SIZE(dump) < 65 + 7) {
-        PyErr_SetString(PyExc_ValueError, "state is too short");
-        return NULL;
-    }
-
-    if (getStateValue(dump, 0, &isSparse) < 0) return NULL;
-    if (getStateValue(dump, 1, &added) < 0) return NULL;
-    if (getStateValue(dump, 2, &sparseCount) < 0) return NULL;
-
-    /* Versions before 4.0 used sparse representation here but cut register
-     * indexes down to 26 bits, so the registers can't be recovered. */
-    if (isSparse && self->p > SPARSE_MAX_P) {
-        PyErr_Format(PyExc_ValueError,
-            "sparse state is not supported for p > %d", SPARSE_MAX_P);
-        return NULL;
-    }
-
-    /* The register storage was allocated by the constructor */
-    if ((isSparse != 0) != (self->isSparse != 0)) {
-        PyErr_SetString(PyExc_ValueError,
-            "state representation does not match the constructor arguments");
-        return NULL;
-    }
-
-    if (self->isSparse) {
-        SparseEntry* entries;
-
-        if (sparseCount > self->size ||
-            (uint64_t)PyList_GET_SIZE(dump) != sparseCount + 65 + 7) {
-            PyErr_SetString(PyExc_ValueError, "state has the wrong number of registers");
-            return NULL;
-        }
-
-        /* Allocate exact capacity for the deserialized entries */
-        entries = (SparseEntry*)malloc((sparseCount ? sparseCount : 1) * sizeof(SparseEntry));
-
-        if (entries == NULL) {
-            PyErr_NoMemory();
-            return NULL;
-        }
-
-        for (uint64_t i = 0; i < sparseCount; i++) {
-            PyObject* pair = PyList_GET_ITEM(dump, 72 + i);
-            uint64_t index, fsb;
-
-            if (!PyList_Check(pair) || PyList_GET_SIZE(pair) != 2) {
-                PyErr_SetString(PyExc_ValueError,
-                    "sparse registers must be [index, value] lists");
-                free(entries);
-                return NULL;
-            }
-
-            if (getStateValue(pair, 0, &index) < 0 || getStateValue(pair, 1, &fsb) < 0) {
-                free(entries);
-                return NULL;
-            }
-
-            /* Entries are sorted by index and hold non-zero registers */
-            if (index >= self->size || fsb == 0 || fsb > maxFsb ||
-                (i > 0 && index <= SPARSE_INDEX(entries[i - 1]))) {
-                PyErr_SetString(PyExc_ValueError, "state has an invalid sparse register");
-                free(entries);
-                return NULL;
-            }
-
-            entries[i] = SPARSE_ENTRY(index, fsb);
-            histogram[fsb]++;
-        }
-
-        histogram[0] = self->size - sparseCount; /* The rest are zero */
-
-        free(self->sparseRegisters);
-        self->sparseRegisters = entries;
-        self->sparseCount = sparseCount;
-        self->sparseCapacity = sparseCount;
-        self->bufferSize = 0;
-    } else {
-        if ((uint64_t)PyList_GET_SIZE(dump) != self->size + 65 + 7) {
-            PyErr_SetString(PyExc_ValueError, "state has the wrong number of registers");
-            return NULL;
-        }
-
-        for (uint64_t i = 0; i < self->size; i++) {
-            if (getStateValue(dump, 72 + i, &val) < 0) return NULL;
-
-            if (val > maxFsb) {
-                PyErr_SetString(PyExc_ValueError, "state has an invalid register value");
-                return NULL;
-            }
-
-            histogram[val]++;
-        }
-
-        for (uint64_t i = 0; i < self->size; i++) {
-            val = PyLong_AsUnsignedLongLong(PyList_GET_ITEM(dump, 72 + i));
-            setDenseRegister(i, (uint8_t)val, self->registers);
-        }
-
-        self->sparseCount = 0;
-    }
-
-    memcpy(self->histogram, histogram, sizeof(histogram));
     self->added = added;
     self->isCached = 0;
     self->cache = 0;
+}
+
+
+/* Restores the state written by HyperLogLog_reduce(). Returns 0 on success,
+ * -1 on failure (sets an exception). */
+static int setState(HyperLogLog* self, PyObject* state)
+{
+    uint64_t version, added, isSparse;
+    PyObject* data;
+
+    if (PyTuple_GET_SIZE(state) < 1) {
+        PyErr_SetString(PyExc_ValueError, "state is too short");
+        return -1;
+    }
+
+    if (getStateValue(PyTuple_GET_ITEM(state, 0), &version) < 0) return -1;
+
+    if (version != STATE_VERSION) {
+        PyErr_Format(PyExc_ValueError, "unsupported state version %llu",
+            (unsigned long long)version);
+        return -1;
+    }
+
+    if (PyTuple_GET_SIZE(state) != 4) {
+        PyErr_SetString(PyExc_ValueError, "state has the wrong length");
+        return -1;
+    }
+
+    if (getStateValue(PyTuple_GET_ITEM(state, 1), &added) < 0) return -1;
+    if (getStateValue(PyTuple_GET_ITEM(state, 2), &isSparse) < 0) return -1;
+
+    data = PyTuple_GET_ITEM(state, 3);
+
+    if (!PyBytes_Check(data)) {
+        PyErr_SetString(PyExc_TypeError, "state data must be bytes");
+        return -1;
+    }
+
+    /* The storage was allocated by the constructor */
+    if ((isSparse != 0) != (self->isSparse != 0)) {
+        PyErr_SetString(PyExc_ValueError,
+            "state representation does not match the constructor arguments");
+        return -1;
+    }
+
+    const uint8_t* bytes = (const uint8_t*)PyBytes_AS_STRING(data);
+    uint64_t length = (uint64_t)PyBytes_GET_SIZE(data);
+
+    if (self->isSparse) {
+        uint64_t count = length/4;
+        SparseEntry* tokens;
+
+        if (length % 4 != 0) {
+            PyErr_SetString(PyExc_ValueError, "state data has the wrong length");
+            return -1;
+        }
+
+        tokens = (SparseEntry*)malloc(length ? length : 1);
+
+        if (tokens == NULL) {
+            PyErr_NoMemory();
+            return -1;
+        }
+
+        for (uint64_t i = 0; i < count; i++, bytes += 4) {
+            tokens[i] = (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 |
+                (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+
+            if (SPARSE_FSB(tokens[i]) == 0 || SPARSE_FSB(tokens[i]) > TOKEN_MAX_FSB ||
+                (i > 0 && SPARSE_INDEX(tokens[i]) <= SPARSE_INDEX(tokens[i - 1]))) {
+                PyErr_SetString(PyExc_ValueError, "state has an invalid token");
+                free(tokens);
+                return -1;
+            }
+        }
+
+        replaceContents(self, tokens, count, NULL, NULL, added);
+
+        return limitTokens(self);
+    }
+
+    uint64_t histogram[65] = {0};
+    uint64_t maxFsb = 64 - self->p + 1; /* Largest valid register value */
+    uint8_t* registers;
+
+    if (length != denseSize(self->size) - 1) {
+        PyErr_SetString(PyExc_ValueError, "state data has the wrong length");
+        return -1;
+    }
+
+    registers = (uint8_t*)malloc(length + 1);
+
+    if (registers == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+
+    memcpy(registers, bytes, length);
+    registers[length] = 0; /* Padding */
+
+    for (uint64_t i = 0; i < self->size; i++) {
+        uint64_t fsb = getDenseRegister(i, registers);
+
+        if (fsb > maxFsb) {
+            PyErr_SetString(PyExc_ValueError, "state has an invalid register value");
+            free(registers);
+            return -1;
+        }
+
+        histogram[fsb]++;
+    }
+
+    replaceContents(self, NULL, 0, registers, histogram, added);
+    return 0;
+}
+
+
+/* Restores a state written by a version before 4.0. The state is a list:
+ *
+ *     Index  Description
+ *     -----  -----------
+ *     0      isSparse field
+ *     1      added field
+ *     2      number of sparse registers
+ *     3-71   cached estimate and register histogram (ignored)
+ *     72-N   register values, if sparse then lists of the form [register
+ *            index, register value] otherwise integers
+ *
+ * Tokens can't be derived from registers, so the HyperLogLog becomes dense
+ * unless the state is sparse and empty. Returns 0 on success, -1 on failure
+ * (sets an exception). */
+static int setLegacyState(HyperLogLog* self, PyObject* state)
+{
+    uint64_t isSparse, added, count;
+    uint64_t histogram[65] = {0};
+    uint64_t maxFsb = 64 - self->p + 1; /* Largest valid register value */
+    uint8_t* registers;
+
+    if (PyList_GET_SIZE(state) < 72) {
+        PyErr_SetString(PyExc_ValueError, "state is too short");
+        return -1;
+    }
+
+    if (getStateValue(PyList_GET_ITEM(state, 0), &isSparse) < 0) return -1;
+    if (getStateValue(PyList_GET_ITEM(state, 1), &added) < 0) return -1;
+    if (getStateValue(PyList_GET_ITEM(state, 2), &count) < 0) return -1;
+
+    if (!isSparse) count = self->size;
+
+    if (count > self->size || (uint64_t)PyList_GET_SIZE(state) != count + 72) {
+        PyErr_SetString(PyExc_ValueError, "state has the wrong number of registers");
+        return -1;
+    }
+
+    if (count == 0 && self->isSparse) {
+        replaceContents(self, NULL, 0, NULL, NULL, added);
+        return 0;
+    }
+
+    /* Register indexes were cut down to 26 bits */
+    if (isSparse && count > 0 && self->p > TOKEN_BITS) {
+        PyErr_Format(PyExc_ValueError,
+            "sparse state is not supported for p > %d", TOKEN_BITS);
+        return -1;
+    }
+
+    registers = (uint8_t*)calloc(denseSize(self->size), sizeof(uint8_t));
+
+    if (registers == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+
+    histogram[0] = self->size;
+
+    for (uint64_t i = 0, next = 0; i < count; i++) {
+        PyObject* item = PyList_GET_ITEM(state, 72 + i);
+        uint64_t index = i;
+        uint64_t fsb;
+
+        if (isSparse) {
+            if (!PyList_Check(item) || PyList_GET_SIZE(item) != 2) {
+                PyErr_SetString(PyExc_ValueError,
+                    "sparse registers must be [index, value] lists");
+                goto error;
+            }
+
+            if (getStateValue(PyList_GET_ITEM(item, 0), &index) < 0) goto error;
+            item = PyList_GET_ITEM(item, 1);
+        }
+
+        if (getStateValue(item, &fsb) < 0) goto error;
+
+        /* Sparse registers are sorted by index and not zero */
+        if (fsb > maxFsb || index < next || index >= self->size ||
+            (isSparse && fsb == 0)) {
+            PyErr_SetString(PyExc_ValueError, "state has an invalid register");
+            goto error;
+        }
+
+        setDenseRegister(index, (uint8_t)fsb, registers);
+        histogram[0]--;
+        histogram[fsb]++;
+        next = index + 1;
+    }
+
+    replaceContents(self, NULL, 0, registers, histogram, added);
+    return 0;
+
+error:
+    free(registers);
+    return -1;
+}
+
+
+/* De-serialization method used to restore pickled objects. The state is
+ * validated in full before the object is modified, so a state that is
+ * rejected leaves the object as it was. */
+static PyObject* HyperLogLog_set_state(HyperLogLog* self, PyObject* args)
+{
+    PyObject* state;
+    int rc;
+
+    if (!PyArg_ParseTuple(args, "O:setstate", &state)) return NULL;
+
+    if (PyTuple_Check(state)) {
+        rc = setState(self, state);
+    } else if (PyList_Check(state)) {
+        rc = setLegacyState(self, state);
+    } else {
+        PyErr_SetString(PyExc_TypeError, "state must be a tuple or a list");
+        return NULL;
+    }
+
+    if (rc < 0) return NULL;
 
     Py_RETURN_NONE;
 }
