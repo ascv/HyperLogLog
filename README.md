@@ -43,6 +43,8 @@ Changelog
 * `add()` now returns `None`. It used to return whether a register was
   updated, but only in dense representation; in sparse representation it
   always returned `False`.
+* `merge()` and `intersection_cardinality()` now raise `ValueError` if the two
+  HyperLogLogs have different seeds. The result used to be meaningless.
 * Unpickling now validates the pickled state and raises `ValueError` or
   `TypeError` if it does not describe a valid `HyperLogLog`. Objects pickled
   in 3.0 load as before.
@@ -219,7 +221,8 @@ seed to this hash function can be set in the `HyperLogLog` constructor:
 123456789
 ```
 
-A seed is an integer from 0 to 2^64 - 1.
+A seed is an integer from 0 to 2^64 - 1. HyperLogLogs can only be merged or
+intersected if they have the same seed and the same number of registers.
 
 The hash function can also be called directly:
 ```
