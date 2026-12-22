@@ -15,6 +15,9 @@ make install
 # Run tests
 python test.py
 
+# Run benchmarks (--json saves results, --compare shows the change against saved results)
+python benchmark.py
+
 # Build distributions
 make wheel_manylinux  # Recommended: builds in Docker manylinux container
 make wheel_musllinux  # For Alpine/musl
