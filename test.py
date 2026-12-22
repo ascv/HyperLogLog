@@ -209,6 +209,51 @@ class TestMaxRegisterValue(unittest.TestCase):
         self.assertEqual(sum(hll._histogram()), hll.size())
 
 
+class TestSaturatedRegisterEstimate(unittest.TestCase):
+    """The estimator's tau term uses the count of registers holding the
+    largest value, 64 - p + 1."""
+
+    @staticmethod
+    def tau(x):
+        if x == 0.0 or x == 1.0:
+            return 0.0
+
+        y = 1.0
+        z = 1 - x
+
+        while True:
+            x = x ** 0.5
+            z_prime = z
+            y *= 0.5
+            z -= (1 - x) ** 2 * y
+
+            if z_prime == z:
+                return z / 3
+
+    def test_cardinality_with_saturated_register(self):
+        for sparse in (True, False):
+            hll = HyperLogLog(p=2, sparse=sparse)
+            seed = hll.seed()
+
+            # One register at the largest value, 63, and three at 62.
+            hll.add(murmur64a_preimage(0 << 62, seed))
+
+            for index in (1, 2, 3):
+                hll.add(murmur64a_preimage((index << 62) | 1, seed))
+
+            self.assertEqual(list(hll.registers()), [63, 62, 62, 62])
+
+            m = 4.0
+            z = m * self.tau((m - 1) / m)
+
+            for k in range(62, 0, -1):
+                z = 0.5 * (z + (3 if k == 62 else 0))
+
+            expected = 0.7213475 * m * m / z
+            estimate = hll.cardinality()
+            self.assertLess(abs(estimate - expected) / expected, 1e-9)
+
+
 class TestHash(unittest.TestCase):
 
     def test_hash_str_and_bytes_are_equivalent(self):
