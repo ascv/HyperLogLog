@@ -1,6 +1,7 @@
 import os
 import pickle
 import random
+import subprocess
 import sys
 import unittest
 
@@ -181,6 +182,23 @@ class TestLargePrecision(unittest.TestCase):
                 self.assertEqual(hll.size(), 2**p)
                 self.assertEqual(hll._histogram()[0], 2**p)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'needs RLIMIT_AS')
+    def test_pickle_out_of_memory(self):
+        # The state list for p=28 needs 2 GiB, which is over the limit
+        code = (
+            'import resource\n'
+            'from HLL import HyperLogLog\n'
+            'resource.setrlimit(resource.RLIMIT_AS, (2**30, 2**30))\n'
+            'hll = HyperLogLog(p=28)\n'
+            'try:\n'
+            '    hll.__reduce__()\n'
+            'except MemoryError:\n'
+            '    print("MemoryError")\n')
+        result = subprocess.run([sys.executable, '-c', code],
+                                capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout.strip()),
+                         (0, 'MemoryError'), result.stderr)
+
     def test_size_calculation_does_not_overflow(self):
         # 6 * 2^63 is zero modulo 2^64
         for p in (61, 62, 63):
@@ -188,6 +206,35 @@ class TestLargePrecision(unittest.TestCase):
                 with self.subTest(p=p, sparse=sparse):
                     with self.assertRaises(MemoryError):
                         HyperLogLog(p=p, sparse=sparse)
+
+
+class TestReinitialize(unittest.TestCase):
+
+    def test_init_replaces_the_previous_state(self):
+        configs = [dict(p=8, sparse=True), dict(p=10, sparse=False), dict(p=27)]
+        for first in configs:
+            for second in configs:
+                with self.subTest(first=first, second=second):
+                    hll = HyperLogLog(**first)
+                    hll.add_many(['a', 'b', 'c'])
+                    hll.__init__(**second)
+                    fresh = HyperLogLog(**second)
+                    self.assertEqual(hll._get_meta(), fresh._get_meta())
+                    self.assertEqual(hll._histogram(), fresh._histogram())
+                    hll.add('d')
+                    fresh.add('d')
+                    # cardinality() also flushes the sparse buffer
+                    self.assertEqual(hll.cardinality(), 1)
+                    self.assertEqual(fresh.cardinality(), 1)
+                    self.assertEqual(hll._histogram(), fresh._histogram())
+
+    def test_rejected_arguments_leave_the_object_unchanged(self):
+        hll = HyperLogLog(p=8)
+        hll.add_many(['a', 'b', 'c'])
+        with self.assertRaises(ValueError):
+            hll.__init__(p=64)
+        self.assertEqual(hll.size(), 2**8)
+        self.assertEqual(hll.cardinality(), 3)
 
 
 class TestSeed(unittest.TestCase):
