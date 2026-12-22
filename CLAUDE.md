@@ -36,7 +36,7 @@ make clean            # Remove build artifacts
 
 ### Core Components
 
-- **`src/hll.c`** - Main C implementation (~1200 lines). Contains Python C API bindings, all HyperLogLog methods, and dual register storage logic.
+- **`src/hll.c`** - Main C implementation (~2000 lines). Contains Python C API bindings, all HyperLogLog methods, and dual register storage logic.
 - **`src/hll.h`** - Header with forward declarations.
 - **`lib/murmur2.c`** - Murmur64A hash function implementation.
 - **`lib/murmur2.h`** - Hash function header.
@@ -47,7 +47,7 @@ The library uses a hybrid sparse/dense approach:
 
 1. **Sparse mode** (default, `p` <= 26): Stores a sorted array of 32-bit hash tokens (26 hash bits + position of the first set bit after them), from which the registers are derived. Estimates are nearly exact.
 2. **Dense mode**: Stores all registers using 6 bits each. Automatic switch when the tokens would take more memory than the dense registers.
-3. **Temporary buffer**: Defers register updates in sparse mode for performance. Configurable via `max_buffer_size`.
+3. **Temporary buffer**: Defers register updates in sparse mode for performance. Configurable via `max_sparse_buffer_size`.
 
 ### Key API
 
@@ -65,7 +65,7 @@ hll.get_register(i)      # Get register value (0-63)
 hll.size()               # Number of registers
 ```
 
-Constructor parameters: `p`, `seed`, `sparse`, `max_list_size`, `max_buffer_size`
+Constructor parameters: `p`, `seed`, `sparse`, `max_sparse_list_size`, `max_sparse_buffer_size`
 
 ### Algorithm Reference
 
