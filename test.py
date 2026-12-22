@@ -292,6 +292,41 @@ class TestSaturatedRegisterEstimate(unittest.TestCase):
             self.assertLess(abs(estimate - expected) / expected, 1e-9)
 
 
+class TestSetStateRebuildsHistogram(unittest.TestCase):
+    """The histogram is derived from the registers when unpickling, so a
+    serialized histogram that disagrees with the registers is ignored."""
+
+    def check(self, sparse):
+        hll = HyperLogLog(p=12, sparse=sparse)
+
+        for i in range(100 if sparse else 5000):
+            hll.add(str(i))
+
+        cls, args, state = hll.__reduce__()
+        dump = list(state)
+        self.assertEqual(dump[0], int(sparse))
+        dump[7:72] = [0] * 65  # wipe the serialized histogram
+
+        restored = cls(*args)
+        restored.__setstate__(dump)
+        self.assertEqual(restored._histogram(), hll._histogram())
+        self.assertEqual(restored.registers(), hll.registers())
+
+        for i in range(5000, 20000):
+            hll.add(str(i))
+            restored.add(str(i))
+
+        self.assertEqual(restored._histogram(), hll._histogram())
+        self.assertEqual(sum(restored._histogram()), restored.size())
+        self.assertEqual(restored.cardinality(), hll.cardinality())
+
+    def test_dense(self):
+        self.check(sparse=False)
+
+    def test_sparse(self):
+        self.check(sparse=True)
+
+
 class TestHash(unittest.TestCase):
 
     def test_hash_str_and_bytes_are_equivalent(self):
