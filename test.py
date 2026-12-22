@@ -171,6 +171,46 @@ class TestSeed(unittest.TestCase):
                     HyperLogLog(5, seed=seed)
 
 
+class TestSeedMismatch(unittest.TestCase):
+
+    def pairs(self, seed_a, seed_b):
+        """Every sparse/dense pairing of two sketches that share 100 of 300 elements."""
+        pairs = []
+        for sparse_a in (True, False):
+            for sparse_b in (True, False):
+                a = HyperLogLog(12, seed=seed_a, sparse=sparse_a)
+                b = HyperLogLog(12, seed=seed_b, sparse=sparse_b)
+                a.add_many([str(i) for i in range(200)])
+                b.add_many([str(i) for i in range(100, 300)])
+                pairs.append((a, b))
+        return pairs
+
+    def test_merge_rejects_different_seeds(self):
+        for a, b in self.pairs(1, 2):
+            before = a.registers(), b.registers(), a.cardinality()
+            with self.assertRaisesRegex(ValueError, 'Unequal seeds'):
+                a.merge(b)
+            self.assertEqual((a.registers(), b.registers(), a.cardinality()), before)
+
+    def test_intersection_rejects_different_seeds(self):
+        for a, b in self.pairs(1, 2):
+            with self.assertRaisesRegex(ValueError, 'Unequal seeds'):
+                a.intersection_cardinality(b)
+
+    def test_seeds_differing_only_in_high_bits(self):
+        for a, b in self.pairs(1, 1 + 2**32):
+            with self.assertRaisesRegex(ValueError, 'Unequal seeds'):
+                a.merge(b)
+            with self.assertRaisesRegex(ValueError, 'Unequal seeds'):
+                a.intersection_cardinality(b)
+
+    def test_equal_seeds(self):
+        for a, b in self.pairs(2**40, 2**40):
+            self.assertAlmostEqual(a.intersection_cardinality(b), 100, delta=20)
+            a.merge(b)
+            self.assertAlmostEqual(a.cardinality(), 300, delta=15)
+
+
 def murmur64a_preimage(target, seed):
     """Returns the 8 byte key whose MurmurHash64A hash is `target`."""
     m = 0xc6a4a7935bd1e995

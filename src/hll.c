@@ -1034,12 +1034,30 @@ static int mergeSparse(HyperLogLog* self, HyperLogLog* other)
 }
 
 
+/* Checks that two sketches can be combined. Registers are only comparable
+ * when both sketches have the same size and hash elements the same way.
+ * Returns 0 if they can, -1 if not (sets an exception). */
+static int checkCompatible(HyperLogLog* self, HyperLogLog* other)
+{
+    if (other->size != self->size) {
+        PyErr_SetString(PyExc_ValueError, "Unequal sizes");
+        return -1;
+    }
+
+    if (other->seed != self->seed) {
+        PyErr_SetString(PyExc_ValueError, "Unequal seeds");
+        return -1;
+    }
+
+    return 0;
+}
+
+
 /* Merges another HyperLogLog into the current HyperLogLog. The registers of
  * the other HyperLogLog are unaffected. */
 static PyObject* HyperLogLog_merge(HyperLogLog* self, PyObject* args)
 {
     HyperLogLog* otherHLL;
-    uint64_t otherSize;
 
     if (!PyArg_ParseTuple(args, "O", &otherHLL)) return NULL;
 
@@ -1048,12 +1066,7 @@ static PyObject* HyperLogLog_merge(HyperLogLog* self, PyObject* args)
         return NULL;
     }
 
-    otherSize = otherHLL->size;
-
-    if (otherSize != self->size) {
-        PyErr_SetString(PyExc_ValueError, "Unequal sizes");
-        return NULL;
-    }
+    if (checkCompatible(self, otherHLL) < 0) return NULL;
 
     self->isCached = 0;
 
@@ -1112,10 +1125,7 @@ static PyObject* HyperLogLog_intersection_cardinality(HyperLogLog* self, PyObjec
         return NULL;
     }
 
-    if (other->size != self->size) {
-        PyErr_SetString(PyExc_ValueError, "Unequal sizes");
-        return NULL;
-    }
+    if (checkCompatible(self, other) < 0) return NULL;
 
     p = self->p;
     q = 64 - p;
