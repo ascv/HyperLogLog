@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <Python.h>
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -513,11 +514,9 @@ static inline int setRegister(HyperLogLog* self, uint64_t index, uint8_t newFsb)
             self->histogram[newFsb] += 1; /* Increment the new count */
             self->isCached = 0;
 
-            if (self->histogram[fsb] == 0) {
-                self->histogram[0] -= 1;
-            } else {
-                self->histogram[fsb] -= 1;
-            }
+            /* The register held fsb, so the histogram counts it there */
+            assert(self->histogram[fsb] > 0);
+            self->histogram[fsb] -= 1;
 
             return 1;
         }
