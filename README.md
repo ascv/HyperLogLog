@@ -64,6 +64,8 @@ Changelog
   representation now stores 26 bits of each hash instead of a register index,
   still using 4 bytes per entry. With `p=12` the typical error for up to 768
   elements is about 0.01%, down from 1.1%.
+* `intersection_cardinality()` is nearly exact when both HyperLogLogs are
+  sparse, even if they have few elements in common.
 * Added `cardinality(method='martingale')`, an estimate with about 20% less
   error than the default for HyperLogLogs that are not merged.
 * Added `add_many(iterable)` for adding every element of an iterable in one
@@ -307,6 +309,11 @@ Note that objects objects must have the same `p` value:
 >>> A.intersection_cardinality(B)
 50164
 ```
+
+If both are in sparse representation the estimate is nearly exact, see below.
+Otherwise it has an error that depends mostly on the size of the HyperLogLogs
+rather than the size of the intersection, so small intersections of large
+HyperLogLogs can't be estimated well.
 
 Register representation
 -----------------------

@@ -1059,6 +1059,68 @@ class TestTokens(unittest.TestCase):
         self.assertEqual(hll.cardinality(), 3)
 
 
+class TestSparseIntersection(unittest.TestCase):
+
+    def pair(self, p, n, m, overlap, sparse=(True, True), seed=314):
+        """Sketches of n and m elements with the given number in common."""
+        a = HyperLogLog(p=p, seed=seed, sparse=sparse[0])
+        b = HyperLogLog(p=p, seed=seed, sparse=sparse[1])
+        a.add_range(0, n)
+        b.add_range(n - overlap, m)
+        return a, b
+
+    def test_nearly_exact(self):
+        for n, m, overlap in ((700, 700, 0), (700, 700, 1), (700, 700, 350),
+                              (700, 700, 700), (700, 5, 3), (1, 1, 1), (768, 768, 10)):
+            for seed in range(10):
+                with self.subTest(n=n, m=m, overlap=overlap, seed=seed):
+                    a, b = self.pair(12, n, m, overlap, seed=seed)
+                    self.assertAlmostEqual(a.intersection_cardinality(b), overlap, delta=1)
+                    self.assertEqual(a.intersection_cardinality(b),
+                                     b.intersection_cardinality(a))
+                    self.assertTrue(a._get_meta()['is_sparse'] and b._get_meta()['is_sparse'])
+
+    def test_corrects_for_shared_indexes(self):
+        # Without a correction about 150000^2 / 2^26 = 335 elements would
+        # appear to be in common
+        a, b = self.pair(20, 150000, 150000, 0)
+        self.assertTrue(a._get_meta()['is_sparse'])
+        self.assertLess(a.intersection_cardinality(b), 100)
+        a, b = self.pair(20, 150000, 150000, 5000)
+        self.assertAlmostEqual(a.intersection_cardinality(b), 5000, delta=100)
+
+    def test_empty(self):
+        a, b = self.pair(12, 100, 0, 0)
+        self.assertEqual(a.intersection_cardinality(b), 0)
+        self.assertEqual(b.intersection_cardinality(a), 0)
+        self.assertEqual(b.intersection_cardinality(b), 0)
+
+    def test_with_itself_equals_cardinality(self):
+        for p, n in ((12, 700), (20, 150000)):
+            a = HyperLogLog(p=p)
+            a.add_range(0, n)
+            self.assertEqual(a.intersection_cardinality(a), a.cardinality())
+
+    def test_buffered_elements_are_included(self):
+        a, b = self.pair(12, 20, 20, 10)
+        self.assertGreater(a._get_meta()['buffer_size'], 0)
+        self.assertEqual(a.intersection_cardinality(b), 10)
+
+    def test_does_not_modify_the_sketches(self):
+        a, b = self.pair(12, 700, 700, 100)
+        before = a.registers(), b.registers(), a.cardinality(), b.cardinality()
+        a.intersection_cardinality(b)
+        self.assertEqual(
+            (a.registers(), b.registers(), a.cardinality(), b.cardinality()), before)
+
+    def test_mixed_representations_use_the_registers(self):
+        both_dense = self.pair(12, 700, 700, 350, (False, False))
+        expected = both_dense[0].intersection_cardinality(both_dense[1])
+        for sparse in ((True, False), (False, True)):
+            a, b = self.pair(12, 700, 700, 350, sparse)
+            self.assertEqual(a.intersection_cardinality(b), expected)
+
+
 class TestMartingale(unittest.TestCase):
 
     def reference(self, p, values, seed=314):
