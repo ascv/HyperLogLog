@@ -1,6 +1,7 @@
 import os
 import pickle
 import random
+import sys
 import unittest
 
 from HLL import HyperLogLog
@@ -325,6 +326,143 @@ class TestSetStateRebuildsHistogram(unittest.TestCase):
 
     def test_sparse(self):
         self.check(sparse=True)
+
+
+class TestAddMany(unittest.TestCase):
+
+    ITEMS = ['item-%d' % i for i in range(3000)]
+
+    def expected(self, items, **kwargs):
+        hll = HyperLogLog(**kwargs)
+
+        for item in items:
+            hll.add(item)
+
+        return hll
+
+    def check(self, iterable, items=None, **kwargs):
+        expected = self.expected(self.ITEMS if items is None else items, **kwargs)
+        hll = HyperLogLog(**kwargs)
+        self.assertIsNone(hll.add_many(iterable))
+        self.assertEqual(hll.registers(), expected.registers())
+        self.assertEqual(hll._histogram(), expected._histogram())
+        self.assertEqual(hll.cardinality(), expected.cardinality())
+
+    def test_list(self):
+        for sparse in (True, False):
+            self.check(list(self.ITEMS), p=8, sparse=sparse)
+
+    def test_tuple(self):
+        for sparse in (True, False):
+            self.check(tuple(self.ITEMS), p=8, sparse=sparse)
+
+    def test_generator(self):
+        for sparse in (True, False):
+            self.check((item for item in self.ITEMS), p=8, sparse=sparse)
+
+    def test_other_iterables(self):
+        self.check(set(self.ITEMS), p=8)
+        self.check(dict.fromkeys(self.ITEMS), p=8)
+        self.check(iter(self.ITEMS), p=8)
+
+        class MyList(list):
+            pass
+
+        self.check(MyList(self.ITEMS), p=8)
+
+    def test_stays_sparse(self):
+        items = self.ITEMS[:20]
+        hll = HyperLogLog(p=14, sparse=True)
+        hll.add_many(items)
+        self.assertTrue(hll._get_meta()['is_sparse'])
+        self.check(items, items=items, p=14, sparse=True)
+
+    def test_mixed_element_types(self):
+        items = ['a', b'b', bytearray(b'c'), memoryview(b'd'), 't\u00e9st']
+        equivalent = [b'a', b'b', b'c', b'd', 't\u00e9st'.encode('utf-8')]
+        self.check(items, items=equivalent, p=8, sparse=False)
+
+    def test_empty(self):
+        for iterable in ([], (), iter([])):
+            hll = HyperLogLog(p=8)
+            self.assertIsNone(hll.add_many(iterable))
+            self.assertEqual(hll.cardinality(), 0)
+
+    def test_invalidates_cached_cardinality(self):
+        for sparse in (True, False):
+            hll = HyperLogLog(p=8, sparse=sparse)
+            hll.add_many(self.ITEMS[:10])
+            before = hll.cardinality()
+            hll.add_many(self.ITEMS[10:])
+            self.assertGreater(hll.cardinality(), before)
+
+    def test_single_element_argument_is_rejected(self):
+        hll = HyperLogLog(p=8)
+
+        for arg in ('abc', b'abc', bytearray(b'abc')):
+            with self.assertRaises(TypeError):
+                hll.add_many(arg)
+
+        self.assertEqual(hll.cardinality(), 0)
+
+    def test_non_iterable(self):
+        hll = HyperLogLog(p=8)
+
+        for arg in (123, None, 1.5):
+            with self.assertRaises(TypeError):
+                hll.add_many(arg)
+
+    def test_argument_count(self):
+        hll = HyperLogLog(p=8)
+
+        with self.assertRaises(TypeError):
+            hll.add_many()
+
+        with self.assertRaises(TypeError):
+            hll.add_many(['a'], ['b'])
+
+    def test_bad_element_keeps_earlier_elements(self):
+        for make in (list, tuple, iter):
+            hll = HyperLogLog(p=8, sparse=False)
+
+            with self.assertRaises(TypeError):
+                hll.add_many(make(['a', 'b', 123, 'c']))
+
+            expected = self.expected(['a', 'b'], p=8, sparse=False)
+            self.assertEqual(hll.registers(), expected.registers())
+
+    def test_iterator_exception_propagates(self):
+        def items():
+            yield 'a'
+            yield 'b'
+            raise KeyError('boom')
+
+        hll = HyperLogLog(p=8, sparse=False)
+
+        with self.assertRaises(KeyError):
+            hll.add_many(items())
+
+        expected = self.expected(['a', 'b'], p=8, sparse=False)
+        self.assertEqual(hll.registers(), expected.registers())
+
+    def test_list_mutated_while_adding(self):
+        # Requires Python-level buffer exports (PEP 688).
+        if sys.version_info < (3, 12):
+            self.skipTest('requires Python 3.12')
+
+        items = []
+
+        class Shrinker:
+            def __buffer__(self, flags):
+                del items[1:]
+                return memoryview(b'shrinker')
+
+        items.extend([Shrinker()] + ['x%d' % i for i in range(1000)])
+        hll = HyperLogLog(p=8, sparse=False)
+        hll.add_many(items)
+
+        expected = self.expected([b'shrinker'], p=8, sparse=False)
+        self.assertEqual(hll.registers(), expected.registers())
 
 
 class TestHash(unittest.TestCase):

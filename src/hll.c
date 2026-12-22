@@ -646,10 +646,11 @@ static inline uint64_t hashRank(uint64_t hash, uint64_t p)
 /* Get a pointer to, and the length of, the bytes to hash for an element.
  * Accepts bytes, str (hashed as UTF-8) and any other object exporting a
  * contiguous buffer. Returns 0 on success, -1 on failure (sets an exception).
+ * `what` names the value in the TypeError message, e.g. "add() argument".
  *
  * On success the caller must call PyBuffer_Release(view) once it is done with
  * the data. This is a no-op unless the buffer protocol path was taken. */
-static inline int getHashInput(PyObject* item, const char* method,
+static inline int getHashInput(PyObject* item, const char* what,
     const char** data, Py_ssize_t* dataLen, Py_buffer* view)
 {
     view->obj = NULL; /* Only set when the buffer protocol path is taken */
@@ -666,12 +667,33 @@ static inline int getHashInput(PyObject* item, const char* method,
         *dataLen = view->len;
     } else {
         PyErr_Format(PyExc_TypeError,
-            "%s() argument must be str or a bytes-like object, not %.200s",
-            method, Py_TYPE(item)->tp_name);
+            "%s must be str or a bytes-like object, not %.200s",
+            what, Py_TYPE(item)->tp_name);
         return -1;
     }
 
     return 0;
+}
+
+
+/* Hash an element and update its register. Returns 1 if the register was
+ * updated, 0 if it was not and -1 on failure (sets an exception). */
+static inline int addElement(HyperLogLog* self, PyObject* item, const char* what)
+{
+    const char* data;
+    Py_ssize_t dataLen;
+    uint64_t hash, index, newFsb;
+    Py_buffer view;
+
+    if (getHashInput(item, what, &data, &dataLen, &view) < 0) return -1;
+
+    hash = MurmurHash64A((void*)data, dataLen, self->seed);
+    PyBuffer_Release(&view);
+
+    index = (hash >> (64 - self->p)); /* Use the first p bits as an index */
+    newFsb = hashRank(hash, self->p); /* First set bit in the remaining bits */
+
+    return setRegister(self, index, (uint8_t)newFsb);
 }
 
 
@@ -680,19 +702,7 @@ static inline int getHashInput(PyObject* item, const char* method,
  * format string parsing on every call. */
 static PyObject* HyperLogLog_add(HyperLogLog* self, PyObject* item)
 {
-    const char* data;
-    Py_ssize_t dataLen;
-    uint64_t hash, index, newFsb;
-    Py_buffer view;
-
-    if (getHashInput(item, "add", &data, &dataLen, &view) < 0) return NULL;
-
-    hash = MurmurHash64A((void*)data, dataLen, self->seed);
-    PyBuffer_Release(&view);
-
-    index = (hash >> (64 - self->p)); /* Use the first p bits as an index */
-    newFsb = hashRank(hash, self->p); /* First set bit in the remaining bits */
-    int updated = setRegister(self, index, (uint8_t)newFsb);
+    int updated = addElement(self, item, "add() argument");
 
     if (updated < 0) return NULL;
 
@@ -702,6 +712,63 @@ static PyObject* HyperLogLog_add(HyperLogLog* self, PyObject* item)
         Py_RETURN_FALSE;
     }
 };
+
+
+/* Add every element of an iterable. This avoids a Python method call per
+ * element. If an element cannot be added an exception is raised; the elements
+ * before it have already been added. */
+static PyObject* HyperLogLog_add_many(HyperLogLog* self, PyObject* items)
+{
+    PyObject* item;
+    PyObject* iter;
+    int rc;
+
+    /* A str or bytes object is one element, not an iterable of elements.
+     * Iterating it would add its characters, which is never what is meant. */
+    if (PyUnicode_Check(items) || PyBytes_Check(items) || PyByteArray_Check(items)) {
+        PyErr_Format(PyExc_TypeError,
+            "add_many() argument must be an iterable of elements, not %.200s; "
+            "use add() to add a single element",
+            Py_TYPE(items)->tp_name);
+        return NULL;
+    }
+
+    /* Fast path: index lists and tuples directly. The size is read on every
+     * iteration and a reference is held on the element because adding an
+     * element can run arbitrary code (e.g. a buffer export), which could
+     * resize a list. */
+    if (PyList_CheckExact(items) || PyTuple_CheckExact(items)) {
+        for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(items); i++) {
+            item = PySequence_Fast_GET_ITEM(items, i);
+            Py_INCREF(item);
+            rc = addElement(self, item, "add_many() elements");
+            Py_DECREF(item);
+
+            if (rc < 0) return NULL;
+        }
+
+        Py_RETURN_NONE;
+    }
+
+    iter = PyObject_GetIter(items);
+    if (iter == NULL) return NULL;
+
+    while ((item = PyIter_Next(iter)) != NULL) {
+        rc = addElement(self, item, "add_many() elements");
+        Py_DECREF(item);
+
+        if (rc < 0) {
+            Py_DECREF(iter);
+            return NULL;
+        }
+    }
+
+    Py_DECREF(iter);
+
+    if (PyErr_Occurred()) return NULL; /* The iterator raised */
+
+    Py_RETURN_NONE;
+}
 
 
 /* Add a range of sequential 8-byte little-endian integers [start, start+count).
@@ -761,7 +828,7 @@ static PyObject* HyperLogLog_hash(HyperLogLog* self, PyObject* item)
     Py_ssize_t dataLen;
     Py_buffer view;
 
-    if (getHashInput(item, "hash", &data, &dataLen, &view) < 0) return NULL;
+    if (getHashInput(item, "hash() argument", &data, &dataLen, &view) < 0) return NULL;
 
     uint64_t hash = MurmurHash64A((void*) data, dataLen, self->seed);
     PyBuffer_Release(&view);
@@ -1239,6 +1306,9 @@ static PyMemberDef HyperLogLog_members[] = {
 static PyMethodDef HyperLogLog_methods[] = {
     {"add", (PyCFunction)HyperLogLog_add, METH_O,
      "Add an element."
+    },
+    {"add_many", (PyCFunction)HyperLogLog_add_many, METH_O,
+     "Add every element of an iterable."
     },
     {"add_range", (PyCFunction)HyperLogLog_add_range, METH_VARARGS,
      "Add a range of sequential integers [start, start+count) as 8-byte LE."
