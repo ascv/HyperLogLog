@@ -3,7 +3,7 @@ Overview
 
 The HyperLogLog algorithm [1] is a space efficient method to estimate the
 cardinality of extraordinarily large datasets. This module is written in C
-for Python >= 3.6. It implements a 64 bit version of
+for Python >= 3.9. It implements a 64 bit version of
 HyperLogLog [2] using a Murmur64A hash.
 
 
@@ -34,6 +34,48 @@ print(estimate)
 
 Changelog
 =========
+
+4.0
+---
+
+**Breaking changes:**
+
+* `add()` now returns `None`. It used to return whether a register was
+  updated, but only in dense representation; in sparse representation it
+  always returned `False`.
+* Unpickling now validates the pickled state and raises `ValueError` or
+  `TypeError` if it does not describe a valid `HyperLogLog`. Objects pickled
+  in 3.0 load as before.
+
+**New features:**
+
+* Added `add_many(iterable)` for adding every element of an iterable in one
+  call. This is about twice as fast as calling `add()` in a loop on a list.
+* `add()` and `hash()` now also accept `bytearray`, `memoryview` and other
+  objects that export a contiguous buffer.
+* Added `benchmark.py` for timing inserts, cardinality, merge and pickling,
+  and for comparing two builds.
+
+**Performance:**
+
+* `add()` and `hash()` take their argument directly instead of parsing an
+  argument tuple. Calling `add()` in a loop is 2-3x faster.
+
+**Bug fixes:**
+
+* Fixed a register value of 65 being produced when every hashed bit after
+  the register index was zero. In dense representation this overwrote the
+  neighbouring register and wrote past the end of the register histogram;
+  in sparse representation the value was stored as 1. Random input triggers
+  this with probability 2^-(64 - p) per element.
+* Fixed `cardinality()` using the wrong histogram count for registers that
+  hold the largest value. Estimates only change for sketches with such
+  registers.
+* Fixed a crash when adding or hashing an input of 2 GiB or more, and only a
+  prefix being hashed for inputs of 4 GiB or more.
+* The register histogram is now rebuilt from the registers when unpickling,
+  and the cached cardinality is recomputed, so neither can disagree with the
+  registers.
 
 3.0
 ---
@@ -149,6 +191,19 @@ to `p=12` or $2^{12}$ registers.
 8
 >>> for data in ['one', 'two', 'three', 'four',]:
 ...     hll.add(data)
+>>> hll.cardinality()
+4
+```
+
+Elements can be `str`, `bytes` or any other object that exports a contiguous
+buffer. A `str` is hashed as its UTF-8 encoding, so `'data'` and `b'data'` are
+the same element.
+
+Every element of an iterable can be added in one call using `add_many()`. This
+is faster than calling `add()` in a loop because the loop runs in C:
+```
+>>> hll = HyperLogLog(3)
+>>> hll.add_many(['one', 'two', 'three', 'four'])
 >>> hll.cardinality()
 4
 ```
