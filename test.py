@@ -465,6 +465,134 @@ class TestAddMany(unittest.TestCase):
         self.assertEqual(hll.registers(), expected.registers())
 
 
+class TestSetStateValidation(unittest.TestCase):
+    """A state that does not describe a valid sketch is rejected and leaves
+    the object unchanged."""
+
+    def make(self, sparse):
+        hll = HyperLogLog(p=12, sparse=sparse)
+        hll.add_many(str(i) for i in range(100 if sparse else 5000))
+        cls, args, state = hll.__reduce__()
+        self.assertEqual(state[0], int(sparse))
+        return hll, cls, args, list(state)
+
+    def assert_rejected(self, sparse, mutate, error=ValueError):
+        hll, cls, args, dump = self.make(sparse)
+        mutated = mutate(dump)
+        dump = dump if mutated is None else mutated
+
+        target = cls(*args)
+        target.add('already here')
+        registers = target.registers()
+        histogram = target._histogram()
+
+        with self.assertRaises(error):
+            target.__setstate__(dump)
+
+        self.assertEqual(target.registers(), registers)
+        self.assertEqual(target._histogram(), histogram)
+        target.add_many(str(i) for i in range(1000))
+        self.assertEqual(sum(target._histogram()), target.size())
+
+    def test_valid_state_round_trips(self):
+        for sparse in (True, False):
+            hll, cls, args, dump = self.make(sparse)
+            target = cls(*args)
+            target.__setstate__(dump)
+            self.assertEqual(target.registers(), hll.registers())
+            self.assertEqual(target._histogram(), hll._histogram())
+            self.assertEqual(target.cardinality(), hll.cardinality())
+
+    def test_setstate_twice(self):
+        for sparse in (True, False):
+            hll, cls, args, dump = self.make(sparse)
+            target = cls(*args)
+            target.__setstate__(dump)
+            target.__setstate__(dump)
+            self.assertEqual(target.registers(), hll.registers())
+
+    def test_stale_cached_cardinality_is_not_restored(self):
+        for sparse in (True, False):
+            hll, cls, args, dump = self.make(sparse)
+            dump[3] = 1       # is cached
+            dump[4] = 123456  # a cached estimate that is wrong
+            target = cls(*args)
+            target.__setstate__(dump)
+            self.assertEqual(target.cardinality(), hll.cardinality())
+
+    def test_not_a_list(self):
+        self.assert_rejected(False, lambda d: tuple(d), TypeError)
+        self.assert_rejected(False, lambda d: 5, TypeError)
+
+    def test_too_short(self):
+        self.assert_rejected(False, lambda d: d[:10])
+        self.assert_rejected(True, lambda d: d[:10])
+        self.assert_rejected(False, lambda d: [])
+
+    def test_wrong_number_of_registers(self):
+        self.assert_rejected(False, lambda d: d[:-1])
+        self.assert_rejected(False, lambda d: d + [0])
+        self.assert_rejected(True, lambda d: d[:-1])
+        self.assert_rejected(True, lambda d: d + [[4095, 1]])
+
+    def test_representation_mismatch(self):
+        def flip(d):
+            d[0] = 1 - d[0]
+
+        self.assert_rejected(False, flip)
+        self.assert_rejected(True, flip)
+
+    def test_dense_register_out_of_range(self):
+        def setter(value):
+            def mutate(d):
+                d[72 + 1] = value
+            return mutate
+
+        self.assert_rejected(False, setter(54))  # largest valid value is 53
+        self.assert_rejected(False, setter(64))
+        self.assert_rejected(False, setter(2**40))
+        self.assert_rejected(False, setter(-1), OverflowError)
+        self.assert_rejected(False, setter('1'), TypeError)
+
+    def test_sparse_register_invalid(self):
+        def setter(pair, position=72):
+            def mutate(d):
+                d[position] = pair
+            return mutate
+
+        self.assert_rejected(True, setter([0, 0]))        # zero value
+        self.assert_rejected(True, setter([0, 54]))       # value too large
+        self.assert_rejected(True, setter([4096, 1], -1))  # index too large
+        self.assert_rejected(True, setter((0, 1)))        # not a list
+        self.assert_rejected(True, setter([0]))
+        self.assert_rejected(True, setter(['a', 1]), TypeError)
+
+    def test_sparse_registers_out_of_order(self):
+        def swap(d):
+            d[72], d[73] = d[73], d[72]
+
+        def duplicate(d):
+            d[73] = list(d[72])
+
+        self.assert_rejected(True, swap)
+        self.assert_rejected(True, duplicate)
+
+    def test_sparse_count_too_large(self):
+        def mutate(d):
+            d[2] = 2**12 + 1
+            return d[:72] + [[i, 1] for i in range(2**12)] + [[0, 1]]
+
+        self.assert_rejected(True, mutate)
+
+    def test_empty_sparse_round_trip(self):
+        hll = HyperLogLog(p=12, sparse=True)
+        restored = pickle.loads(pickle.dumps(hll))
+        self.assertEqual(restored.cardinality(), 0)
+        restored.add_many(str(i) for i in range(5000))
+        hll.add_many(str(i) for i in range(5000))
+        self.assertEqual(restored.registers(), hll.registers())
+
+
 class TestHash(unittest.TestCase):
 
     def test_hash_str_and_bytes_are_equivalent(self):
