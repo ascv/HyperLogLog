@@ -735,10 +735,11 @@ static PyObject* HyperLogLog_cardinality(HyperLogLog* self)
 
     double alpha = 0.7213475;
     double m = (double)self->size;
-    double z = m*tau((m - (double)self->histogram[self->p + 1])/m);
+    uint64_t q = 64 - self->p; /* Registers hold values in [0, q + 1] */
+    double z = m*tau((m - (double)self->histogram[q + 1])/m);
 
     uint64_t k;
-    for (k = 64 - self->p; k >= 1; --k) {
+    for (k = q; k >= 1; --k) {
         z += self->histogram[k];
         z *= 0.5;
     }
