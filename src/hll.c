@@ -618,7 +618,7 @@ static PyObject* HyperLogLog__histogram(HyperLogLog* self)
     PyObject* histogram = PyList_New(65);
 
     for (int i = 0; i < 65; i++) {
-        PyObject* count = Py_BuildValue("i", self->histogram[i]);
+        PyObject* count = PyLong_FromUnsignedLongLong(self->histogram[i]);
         PyList_SetItem(histogram, i, count);
     }
 
@@ -1435,7 +1435,7 @@ static PyObject* HyperLogLog_set_state(HyperLogLog* self, PyObject* state)
 /* Gets the number of registers. */
 static PyObject* HyperLogLog_size(HyperLogLog* self)
 {
-    return Py_BuildValue("i", self->size);
+    return PyLong_FromUnsignedLongLong(self->size);
 }
 
 

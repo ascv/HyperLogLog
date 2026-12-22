@@ -83,6 +83,7 @@ Changelog
   prefix being hashed for inputs of 4 GiB or more.
 * Fixed register indexes being cut down to 26 bits in sparse representation,
   which stored values in the wrong registers when `p` was above 26.
+* Fixed `size()` returning a wrong number when `p` was above 30.
 * Fixed `p=63` allocating a single byte for the registers in dense
   representation.
 * Fixed the constructor accepting some values of `p` that are out of range.
