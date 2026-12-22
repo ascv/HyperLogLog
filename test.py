@@ -1,3 +1,4 @@
+import os
 import pickle
 import random
 import unittest
@@ -149,6 +150,43 @@ def murmur64a_preimage(target, seed):
     k = (k * m_inv) & mask
 
     return k.to_bytes(8, 'little')
+
+
+@unittest.skipUnless(os.environ.get('HLL_TEST_LARGE'),
+                     'set HLL_TEST_LARGE=1 to run tests that allocate over 4 GiB')
+class TestLargeInput(unittest.TestCase):
+    """Inputs of 2 GiB or more must be hashed in full."""
+
+    @staticmethod
+    def murmur64a_of_zeros(length, seed):
+        """MurmurHash64A of `length` zero bytes, length a multiple of 8."""
+        m = 0xc6a4a7935bd1e995
+        mask = (1 << 64) - 1
+
+        # Each zero block leaves h unchanged by the xor and multiplies it by m.
+        h = seed ^ ((length * m) & mask)
+        h = (h * pow(m, length // 8, 1 << 64)) & mask
+        h ^= h >> 47
+        h = (h * m) & mask
+        h ^= h >> 47
+
+        return h
+
+    def test_hash_of_large_input(self):
+        hll = HyperLogLog(5)
+
+        for length in (2**10, 2**31, 2**32 + 8):
+            data = bytes(length)
+            expected = self.murmur64a_of_zeros(length, hll.seed())
+            self.assertEqual(hll.hash(data), expected)
+            del data
+
+    def test_add_large_input(self):
+        hll = HyperLogLog(5, sparse=False)
+        other = HyperLogLog(5, sparse=False)
+        hll.add(bytes(2**32 + 8))
+        other.add(bytes(8))
+        self.assertNotEqual(hll.registers(), other.registers())
 
 
 class TestMaxRegisterValue(unittest.TestCase):
