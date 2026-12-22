@@ -11,7 +11,7 @@ Quick start
 ===========
 
 Install Python development libraries. This step will depend on your OS. On
-Ubuntu 24.0.4 LTS:
+Ubuntu 24.04 LTS:
 ```
 sudo apt install python-dev-is-python3
 ```
@@ -81,7 +81,6 @@ Changelog
 
 * `add()` and `hash()` take their argument directly instead of parsing an
   argument tuple. Calling `add()` in a loop is 2-3x faster.
-
 * Pickles store registers as bytes instead of a list of integers, which makes
   them smaller and faster to write and load.
 
@@ -263,18 +262,19 @@ intersected if they have the same seed and the same number of registers.
 The hash function can also be called directly:
 ```
 >>> hll.hash('something')
-393810339
+13088778269192222087
 ```
 
 Individual registers can be printed:
 ```
->>> for i in range(2**4):
+>>> hll = HyperLogLog(p=2)
+>>> hll.add_many(['one', 'two', 'three', 'four'])
+>>> for i in range(2**2):
 ...     print(hll.get_register(i))
 0
-0
-3
-0
-4
+1
+1
+1
 ```
 
 `HyperLogLog` objects can be merged. This is done by taking the maximum value
@@ -297,7 +297,7 @@ using Ertl's Joint Maximum Likelihood Estimation (JMLE) method [2]. This
 estimation degrades in accuracy when the Jaccard, J=|A∩B|/|A∪B|, is less
 than .05 and severely degrades when J < .01.
 
-Note that objects objects must have the same `p` value:
+Note that both objects must have the same `p` value:
 ```
 >>> A = HyperLogLog(p=12)
 >>> B = HyperLogLog(p=12)
@@ -307,7 +307,7 @@ Note that objects objects must have the same `p` value:
 >>> for i in range(50000, 100000):
 ...     A.add(str(i))
 >>> A.intersection_cardinality(B)
-50164
+49545
 ```
 
 If both are in sparse representation the estimate is nearly exact, see below.
@@ -338,16 +338,16 @@ Sparse representation is only used when `p` is 26 or less.
 
 Sparse representation can be disabled using the `sparse` flag:
 ```
->>> HyperLogLog(p=2, sparse=False)
+>>> hll = HyperLogLog(p=2, sparse=False)
 ```
 
 Adding an element to the `HyperLogLog` does not immediately update the
 sorted array. A temporary buffer is used to defer this operation. When the
 buffer is full the items are sorted and merged into the array in one pass.
 
-The buffer size can be set using `max_buffer_size`:
+The buffer size can be set using `max_sparse_buffer_size`:
 ```
->>> HyperLogLog(p=15, max_buffer_size=10**5)
+>>> hll = HyperLogLog(p=15, max_sparse_buffer_size=10**5)
 ```
 
 Martingale estimator
