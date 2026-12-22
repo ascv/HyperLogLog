@@ -45,8 +45,8 @@ make clean            # Remove build artifacts
 
 The library uses a hybrid sparse/dense approach:
 
-1. **Sparse mode** (default): Stores only non-zero registers in a sorted linked list. Memory efficient for small datasets.
-2. **Dense mode**: Stores all registers using 6 bits each. Automatic switch when sparse list exceeds `max_list_size`.
+1. **Sparse mode** (default, `p` <= 26): Stores a sorted array of 32-bit hash tokens (26 hash bits + position of the first set bit after them), from which the registers are derived. Estimates are nearly exact.
+2. **Dense mode**: Stores all registers using 6 bits each. Automatic switch when the tokens would take more memory than the dense registers.
 3. **Temporary buffer**: Defers register updates in sparse mode for performance. Configurable via `max_buffer_size`.
 
 ### Key API

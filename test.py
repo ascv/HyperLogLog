@@ -9,6 +9,16 @@ from HLL import HyperLogLog
 from random import randint
 
 
+def legacy_state(hll, sparse):
+    """The state that versions before 4.0 pickled for a sketch with these
+    registers."""
+    registers = list(hll.registers())
+    entries = [[i, value] for i, value in enumerate(registers) if value]
+    state = [int(sparse), 0, len(entries) if sparse else 0, 0, 0, 0, 0]
+    state += [registers.count(value) for value in range(65)]
+    return state + (entries if sparse else registers)
+
+
 class TestAdd(unittest.TestCase):
 
     def setUp(self):
@@ -167,7 +177,9 @@ class TestLargePrecision(unittest.TestCase):
             self.assertFalse(hll._get_meta()['is_sparse'])
 
     def test_sparse_state_above_26_is_rejected(self):
-        state = HyperLogLog(p=12).__reduce__()[2]
+        hll = HyperLogLog(p=12)
+        hll.add('data')
+        state = legacy_state(hll, sparse=True)
         with self.assertRaisesRegex(ValueError, 'not supported for p > 26'):
             HyperLogLog(p=27).__setstate__(state)
 
@@ -184,12 +196,12 @@ class TestLargePrecision(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'linux', 'needs RLIMIT_AS')
     def test_pickle_out_of_memory(self):
-        # The state list for p=28 needs 2 GiB, which is over the limit
+        # The registers for p=29 take 384 MiB, so a copy is over the limit
         code = (
             'import resource\n'
             'from HLL import HyperLogLog\n'
-            'resource.setrlimit(resource.RLIMIT_AS, (2**30, 2**30))\n'
-            'hll = HyperLogLog(p=28)\n'
+            'resource.setrlimit(resource.RLIMIT_AS, (600 * 2**20,) * 2)\n'
+            'hll = HyperLogLog(p=29)\n'
             'try:\n'
             '    hll.__reduce__()\n'
             'except MemoryError:\n'
@@ -496,9 +508,8 @@ class TestSetStateRebuildsHistogram(unittest.TestCase):
         for i in range(100 if sparse else 5000):
             hll.add(str(i))
 
-        cls, args, state = hll.__reduce__()
-        dump = list(state)
-        self.assertEqual(dump[0], int(sparse))
+        cls, args, _ = hll.__reduce__()
+        dump = legacy_state(hll, sparse)
         dump[7:72] = [0] * 65  # wipe the serialized histogram
 
         restored = cls(*args)
@@ -512,6 +523,7 @@ class TestSetStateRebuildsHistogram(unittest.TestCase):
 
         self.assertEqual(restored._histogram(), hll._histogram())
         self.assertEqual(sum(restored._histogram()), restored.size())
+        self.assertFalse(hll._get_meta()['is_sparse'])
         self.assertEqual(restored.cardinality(), hll.cardinality())
 
     def test_dense(self):
@@ -658,16 +670,19 @@ class TestAddMany(unittest.TestCase):
         self.assertEqual(hll.registers(), expected.registers())
 
 
-class TestSetStateValidation(unittest.TestCase):
-    """A state that does not describe a valid sketch is rejected and leaves
+class TestLegacyStateValidation(unittest.TestCase):
+    """A 3.x state that does not describe a valid sketch is rejected and leaves
     the object unchanged."""
 
     def make(self, sparse):
         hll = HyperLogLog(p=12, sparse=sparse)
         hll.add_many(str(i) for i in range(100 if sparse else 5000))
-        cls, args, state = hll.__reduce__()
-        self.assertEqual(state[0], int(sparse))
-        return hll, cls, args, list(state)
+        cls, args, _ = hll.__reduce__()
+
+        # The estimate to expect is the one of the registers
+        dense = HyperLogLog(p=12, sparse=False)
+        dense.merge(hll)
+        return dense, cls, args, legacy_state(hll, sparse)
 
     def assert_rejected(self, sparse, mutate, error=ValueError):
         hll, cls, args, dump = self.make(sparse)
@@ -714,7 +729,7 @@ class TestSetStateValidation(unittest.TestCase):
             self.assertEqual(target.cardinality(), hll.cardinality())
 
     def test_not_a_list(self):
-        self.assert_rejected(False, lambda d: tuple(d), TypeError)
+        self.assert_rejected(False, lambda d: tuple(d))
         self.assert_rejected(False, lambda d: 5, TypeError)
 
     def test_too_short(self):
@@ -777,6 +792,32 @@ class TestSetStateValidation(unittest.TestCase):
 
         self.assert_rejected(True, mutate)
 
+    def test_empty_sparse_state_stays_sparse(self):
+        hll = HyperLogLog(p=12)
+        hll.__setstate__(legacy_state(HyperLogLog(p=12), sparse=True))
+        self.assertTrue(hll._get_meta()['is_sparse'])
+        hll.add_many(['a', 'b'])
+        self.assertEqual(hll.cardinality(), 2)
+
+    def test_loads_a_pickle_written_by_3_0(self):
+        # HyperLogLog(p=4, seed=-1) with 'a', 'b' and 'c' added
+        data = (
+            '800495d9000000000000008c03484c4c948c0b48797065724c6f674c6f679493944b'
+            '044affffffff4b00879452945d94284b004b034b004b004b004b004b004b0d4b004b'
+            '024b004b004b004b014b004b004b004b004b004b004b004b004b004b004b004b004b'
+            '004b004b004b004b004b004b004b004b004b004b004b004b004b004b004b004b004b'
+            '004b004b004b004b004b004b004b004b004b004b004b004b004b004b004b004b004b'
+            '004b004b004b004b004b004b004b004b004b004b004b004b004b004b004b004b004b'
+            '064b004b024b004b024b004b004b004b004b004b0065622e')
+        hll = pickle.loads(bytes.fromhex(data))
+        expected = HyperLogLog(p=4, seed=2**32 - 1)
+        expected.add_many(['a', 'b', 'c'])
+        self.assertEqual(hll.seed(), 2**32 - 1)
+        self.assertEqual(hll.registers(), expected.registers())
+        self.assertFalse(hll._get_meta()['is_sparse'])
+        hll.merge(expected)
+        self.assertEqual(hll.registers(), expected.registers())
+
     def test_empty_sparse_round_trip(self):
         hll = HyperLogLog(p=12, sparse=True)
         restored = pickle.loads(pickle.dumps(hll))
@@ -784,6 +825,228 @@ class TestSetStateValidation(unittest.TestCase):
         restored.add_many(str(i) for i in range(5000))
         hll.add_many(str(i) for i in range(5000))
         self.assertEqual(restored.registers(), hll.registers())
+
+
+class TestState(unittest.TestCase):
+    """The state format written since 4.0."""
+
+    def make(self, sparse):
+        hll = HyperLogLog(p=12, sparse=sparse)
+        hll.add_many(str(i) for i in range(100 if sparse else 5000))
+        return hll, hll.__reduce__()
+
+    def test_round_trip(self):
+        for sparse in (True, False):
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                with self.subTest(sparse=sparse, protocol=protocol):
+                    hll, _ = self.make(sparse)
+                    restored = pickle.loads(pickle.dumps(hll, protocol))
+                    self.assertEqual(restored._get_meta()['is_sparse'], sparse)
+                    self.assertEqual(restored._get_meta()['added'], hll._get_meta()['added'])
+                    self.assertEqual(restored.registers(), hll.registers())
+                    self.assertEqual(restored.cardinality(), hll.cardinality())
+
+                    hll.add_many(str(i) for i in range(5000, 9000))
+                    restored.add_many(str(i) for i in range(5000, 9000))
+                    self.assertEqual(restored._histogram(), hll._histogram())
+                    self.assertEqual(restored.cardinality(), hll.cardinality())
+
+    def test_layout(self):
+        hll = HyperLogLog(p=8, seed=5)
+        # First 26 bits 1 and 0x2000003, first set bits after them 2 and 38
+        for target in (1 << 38 | 1 << 36, 0x2000003 << 38 | 1):
+            hll.add(murmur64a_preimage(target, 5))
+        cls, args, state = hll.__reduce__()
+        self.assertEqual((cls, args), (HyperLogLog, (8, 5, 1)))
+        tokens = (1 << 6 | 2).to_bytes(4, 'little') + (0x2000003 << 6 | 38).to_bytes(4, 'little')
+        self.assertEqual(state, (2, 2, 1, tokens))
+
+        hll = HyperLogLog(p=2, sparse=False)
+        self.assertEqual(hll.__reduce__()[2], (2, 0, 0, bytes(3)))
+
+    def test_invalid_states_are_rejected(self):
+        def token(index, fsb):
+            return (index << 6 | fsb).to_bytes(4, 'little')
+
+        tokens = token(1, 1) + token(2, 39)
+        registers = bytes(3072)
+        cases = [
+            (True, (), ValueError),
+            (True, (1, 0, 1, tokens), ValueError),
+            (True, (3, 0, 1, tokens), ValueError),
+            (True, ('2', 0, 1, tokens), TypeError),
+            (True, (2, 0, 1), ValueError),
+            (True, (2, 0, 1, tokens, 0), ValueError),
+            (True, (2, -1, 1, tokens), OverflowError),
+            (True, (2, 0, 0, registers), ValueError),
+            (True, (2, 0, 1, bytearray(tokens)), TypeError),
+            (True, (2, 0, 1, tokens[:-1]), ValueError),
+            (True, (2, 0, 1, token(2, 1) + token(1, 1)), ValueError),
+            (True, (2, 0, 1, token(1, 1) + token(1, 2)), ValueError),
+            (True, (2, 0, 1, token(1, 0)), ValueError),
+            (True, (2, 0, 1, token(1, 40)), ValueError),
+            (False, (2, 0, 1, tokens), ValueError),
+            (False, (2, 0, 0, registers[:-1]), ValueError),
+            (False, (2, 0, 0, registers + b'\0'), ValueError),
+            (False, (2, 0, 0, b'\xff' * 3072), ValueError),
+            (False, 5, TypeError),
+        ]
+
+        for sparse, state, error in cases:
+            with self.subTest(sparse=sparse, state=str(state)[:60]):
+                hll = HyperLogLog(p=12, sparse=sparse)
+                hll.add_many(['a', 'b'])
+                before = hll.registers(), hll._histogram(), hll.cardinality()
+                with self.assertRaises(error):
+                    hll.__setstate__(state)
+                self.assertEqual(
+                    (hll.registers(), hll._histogram(), hll.cardinality()), before)
+                hll.add('c')
+                self.assertEqual(hll.cardinality(), 3)
+
+    def test_valid_edge_states(self):
+        hll = HyperLogLog(p=12)
+        hll.__setstate__((2, 0, 1, (1 << 6 | 1).to_bytes(4, 'little')
+                                   + (2 << 6 | 39).to_bytes(4, 'little')))
+        self.assertEqual(hll.cardinality(), 2)
+
+    def test_too_many_tokens_become_dense(self):
+        tokens = b''.join((i << 6 | 1).to_bytes(4, 'little') for i in range(5000))
+        hll = HyperLogLog(p=12)
+        hll.__setstate__((2, 0, 1, tokens))
+        self.assertFalse(hll._get_meta()['is_sparse'])
+        self.assertEqual(sum(hll._histogram()), hll.size())
+
+
+class TestTokens(unittest.TestCase):
+    """While a sketch is sparse it stores hash tokens instead of registers."""
+
+    def test_small_counts_are_nearly_exact(self):
+        for p, counts in ((12, (1, 10, 100, 768)), (14, (1000, 3072)), (18, (40000,))):
+            for n in counts:
+                for seed in range(5):
+                    with self.subTest(p=p, n=n, seed=seed):
+                        hll = HyperLogLog(p=p, seed=seed)
+                        hll.add_range(0, n)
+                        # About n^2/2^27 pairs of elements share a token index
+                        self.assertAlmostEqual(
+                            hll.cardinality(), n, delta=1 + 5*n**2/2**27)
+                        self.assertTrue(hll._get_meta()['is_sparse'])
+
+    def test_registers_match_dense(self):
+        for p in list(range(2, 17)) + [20]:
+            for n in (1, 5, 50, 700, 5000):
+                with self.subTest(p=p, n=n):
+                    sparse = HyperLogLog(p=p)
+                    dense = HyperLogLog(p=p, sparse=False)
+                    sparse.add_range(0, n)
+                    dense.add_range(0, n)
+                    self.assertEqual(sparse.registers(), dense.registers())
+                    self.assertEqual(sparse._histogram(), dense._histogram())
+                    for i in range(0, dense.size(), 1 + dense.size() // 500):
+                        self.assertEqual(sparse.get_register(i), dense.get_register(i))
+
+    def test_register_derived_from_token(self):
+        # Hashes chosen so the first set bit after the register index falls
+        # inside, at the end of, or after the 26 bits, or does not exist
+        for p in (2, 12, 25, 26):
+            for position in (1, 26 - p, 27 - p, 28 - p, 64 - p, 65 - p):
+                if position < 1:
+                    continue
+                with self.subTest(p=p, position=position):
+                    index = 2**p - 2
+                    target = index << (64 - p)
+                    if position <= 64 - p:
+                        target |= 1 << (64 - p - position)
+                    hll = HyperLogLog(p=p, sparse=True)
+                    hll.add(murmur64a_preimage(target, hll.seed()))
+                    self.assertEqual(hll.get_register(index), position)
+                    self.assertEqual(hll.get_register(index - 1), 0)
+                    self.assertEqual(hll.get_register(index + 1), 0)
+                    self.assertEqual(hll._histogram()[position], 1)
+
+    def test_same_index_keeps_the_highest_value(self):
+        for order in ((3, 7), (7, 3)):
+            for flush in (True, False):
+                hll = HyperLogLog(p=26)
+                for position in order:
+                    target = 9 << 38 | 1 << (38 - position)
+                    hll.add(murmur64a_preimage(target, hll.seed()))
+                    if flush:
+                        hll.cardinality()
+                self.assertEqual(hll.get_register(9), 7)
+                self.assertEqual(hll.cardinality(), 1)
+
+    def test_estimate_depends_only_on_the_elements(self):
+        for p in (4, 8, 12):
+            limit = 3 * 2**p // 16
+            for n in (limit - 1, limit, limit + 1, limit + 2):
+                items = [str(i) for i in range(n)]
+                reference = HyperLogLog(p=p)
+                reference.add_many(items)
+                expected = reference.cardinality()
+                sparse = reference._get_meta()['is_sparse']
+                self.assertEqual(sparse, n <= limit)
+
+                shuffled = random.sample(items, n)
+                queried = HyperLogLog(p=p)
+                for item in shuffled + shuffled:
+                    queried.add(item)
+                    queried.cardinality()
+
+                small_buffer = HyperLogLog(p=p, max_sparse_buffer_size=1)
+                small_buffer.add_many(shuffled)
+
+                merged = HyperLogLog(p=p)
+                for start in range(3):
+                    part = HyperLogLog(p=p)
+                    part.add_many(items[start::3] + items[:n // 2])
+                    merged.merge(pickle.loads(pickle.dumps(part)))
+
+                for hll in (queried, small_buffer, merged):
+                    with self.subTest(p=p, n=n):
+                        self.assertEqual(hll.cardinality(), expected)
+                        self.assertEqual(hll._get_meta()['is_sparse'], sparse)
+
+    def test_merging_overlapping_sketches_stays_sparse(self):
+        a = HyperLogLog(p=12)
+        a.add_range(0, 700)
+        for _ in range(3):
+            b = HyperLogLog(p=12)
+            b.add_range(0, 700)
+            a.merge(b)
+        a.merge(a)
+        self.assertTrue(a._get_meta()['is_sparse'])
+        self.assertAlmostEqual(a.cardinality(), 700, delta=1)
+
+    def test_merge_mixed_representations(self):
+        expected = HyperLogLog(p=10, sparse=False)
+        expected.add_range(0, 150)
+        for sparse_a in (True, False):
+            for sparse_b in (True, False):
+                with self.subTest(sparse_a=sparse_a, sparse_b=sparse_b):
+                    a = HyperLogLog(p=10, sparse=sparse_a)
+                    b = HyperLogLog(p=10, sparse=sparse_b)
+                    a.add_range(0, 100)
+                    b.add_range(50, 100)
+                    before = b.registers()
+                    a.merge(b)
+                    self.assertEqual(a.registers(), expected.registers())
+                    self.assertEqual(a._histogram(), expected._histogram())
+                    self.assertEqual(b.registers(), before)
+                    self.assertEqual(a._get_meta()['is_sparse'], sparse_a and sparse_b)
+
+    def test_array_does_not_outgrow_dense(self):
+        hll = HyperLogLog(p=12, max_sparse_buffer_size=10)
+        for i in range(768):
+            hll.add(str(i))
+            self.assertLessEqual(4 * hll._get_meta()['sparse_capacity'], 3073)
+
+    def test_smallest_list_size(self):
+        hll = HyperLogLog(p=12, max_sparse_list_size=1)
+        self.assertEqual(hll._get_meta()['max_buffer_size'], 1)
+        hll.add_many(['a', 'b', 'c'])
+        self.assertEqual(hll.cardinality(), 3)
 
 
 class TestHash(unittest.TestCase):
