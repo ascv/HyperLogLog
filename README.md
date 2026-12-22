@@ -53,6 +53,8 @@ Changelog
   call. This is about twice as fast as calling `add()` in a loop on a list.
 * `add()` and `hash()` now also accept `bytearray`, `memoryview` and other
   objects that export a contiguous buffer.
+* `seed` accepts the full 64 bit range, 0 to 2^64 - 1. Seeds above 2^31 - 1
+  used to raise `OverflowError`.
 * Added `benchmark.py` for timing inserts, cardinality, merge and pickling,
   and for comparing two builds.
 
@@ -216,6 +218,8 @@ seed to this hash function can be set in the `HyperLogLog` constructor:
 >>> hll.seed()
 123456789
 ```
+
+A seed is an integer from 0 to 2^64 - 1.
 
 The hash function can also be called directly:
 ```
