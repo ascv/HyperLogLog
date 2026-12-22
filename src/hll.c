@@ -416,14 +416,14 @@ static double estimateFromRegisters(HyperLogLog* self)
 }
 
 
-/* Estimates the cardinality from the number of 26 bit indexes that occur among
- * the tokens (linear counting). This corrects for elements that share an
- * index. The buffer must be empty. */
-static double estimateFromTokens(HyperLogLog* self)
+/* Estimates the cardinality from the number of tokens, which is the number of
+ * 26 bit indexes that occur (linear counting). This corrects for elements that
+ * share an index. */
+static double estimateFromTokens(uint64_t count)
 {
     double indexes = (double)(1UL << TOKEN_BITS);
 
-    return -indexes*log1p(-(double)self->sparseCount/indexes);
+    return -indexes*log1p(-(double)count/indexes);
 }
 
 
@@ -460,7 +460,7 @@ static int transformToDense(HyperLogLog* self) {
     }
 
     self->registers = registers;
-    self->martingale = estimateFromTokens(self);
+    self->martingale = estimateFromTokens(self->sparseCount);
     self->changeSum = getChangeSum(self);
 
     free(self->sparseRegisters);
@@ -891,7 +891,7 @@ static PyObject* HyperLogLog_cardinality(HyperLogLog* self,
 
     if (!self->isCached) {
         self->cache = roundEstimate(self->isSparse ?
-            estimateFromTokens(self) : estimateFromRegisters(self));
+            estimateFromTokens(self->sparseCount) : estimateFromRegisters(self));
         self->isCached = 1;
     }
 
@@ -1141,8 +1141,34 @@ static void buildJointHistogram(HyperLogLog* a, HyperLogLog* b,
     uint64_t* c1, uint64_t* c2, uint64_t* cu,
     uint64_t* ceq, uint64_t* cg1, uint64_t* cg2);
 
-/* Estimate the intersection cardinality with another HyperLogLog using
- * Ertl's Joint Maximum Likelihood Estimation (JMLE) method. */
+/* Estimates the intersection cardinality of two sparse HyperLogLogs. Uses
+ * |A| + |B| - |A or B|, where every term is estimated from a number of tokens
+ * and so nearly exact. This also corrects for different elements of A and B
+ * that share an index. The buffers must be empty. */
+static double intersectTokens(HyperLogLog* a, HyperLogLog* b)
+{
+    uint64_t i = 0, j = 0, common = 0;
+
+    while (i < a->sparseCount && j < b->sparseCount) {
+        uint32_t idxA = SPARSE_INDEX(a->sparseRegisters[i]);
+        uint32_t idxB = SPARSE_INDEX(b->sparseRegisters[j]);
+
+        common += idxA == idxB;
+        i += idxA <= idxB;
+        j += idxB <= idxA;
+    }
+
+    double estimate = estimateFromTokens(a->sparseCount) +
+        estimateFromTokens(b->sparseCount) -
+        estimateFromTokens(a->sparseCount + b->sparseCount - common);
+
+    return estimate > 0.0 ? estimate : 0.0;
+}
+
+
+/* Estimate the intersection cardinality with another HyperLogLog. Uses the
+ * tokens if both are sparse, otherwise Ertl's Joint Maximum Likelihood
+ * Estimation (JMLE) method. */
 static PyObject* HyperLogLog_intersection_cardinality(HyperLogLog* self, PyObject* args)
 {
     HyperLogLog* other;
@@ -1166,6 +1192,10 @@ static PyObject* HyperLogLog_intersection_cardinality(HyperLogLog* self, PyObjec
     m = self->size;
 
     if (flushBuffer(self) < 0 || flushBuffer(other) < 0) return NULL;
+
+    if (self->isSparse && other->isSparse) {
+        return Py_BuildValue("K", roundEstimate(intersectTokens(self, other)));
+    }
 
     /* Stack-allocate joint histogram arrays */
     uint64_t c1[66] = {0};  /* Sketch A histogram */
@@ -1593,7 +1623,7 @@ static PyMethodDef HyperLogLog_methods[] = {
      "Merge another HyperLogLog."
     },
     {"intersection_cardinality", (PyCFunction)HyperLogLog_intersection_cardinality, METH_VARARGS,
-     "Estimate the intersection cardinality with another HyperLogLog using Ertl's JMLE method."
+     "Estimate the intersection cardinality with another HyperLogLog. Nearly exact if both are sparse, otherwise uses Ertl's JMLE method."
     },
     {"hash", (PyCFunction)HyperLogLog_hash, METH_O,
      "Get a MurmurHash64A hash."
