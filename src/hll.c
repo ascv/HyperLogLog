@@ -875,20 +875,22 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
     static char* kwlist[] = {"p", "seed", "sparse", "max_sparse_list_size", "max_sparse_buffer_size", NULL};
     uint64_t maxSparseListSize = 0;
     uint64_t maxSparseBufferSize = 0;
-    int64_t sparse = 1;
+    int p = 12;
+    int sparse = 1;
 
     self->seed = 314;  /* Chosen arbitrarily */
-    self->p = 12;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|iO&ikk", kwlist, &self->p, convertSeed, &self->seed, &sparse, &maxSparseListSize, &maxSparseBufferSize)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|iO&ikk", kwlist, &p, convertSeed, &self->seed, &sparse, &maxSparseListSize, &maxSparseBufferSize)) {
         return -1;
     }
 
-    if (self->p < 2 || self->p > 63) {
+    if (p < 2 || p > 63) {
         char* msg = "p is out of range";
         PyErr_SetString(PyExc_ValueError, msg);
         return -1;
     }
+
+    self->p = (unsigned short)p;
 
     self->added = 0;
     self->cache = 0;

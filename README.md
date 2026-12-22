@@ -77,6 +77,8 @@ Changelog
   registers.
 * Fixed a crash when adding or hashing an input of 2 GiB or more, and only a
   prefix being hashed for inputs of 4 GiB or more.
+* Fixed the constructor accepting some values of `p` that are out of range.
+  For example, `p=65548` was treated as `p=12`.
 * The register histogram is now rebuilt from the registers when unpickling,
   and the cached cardinality is recomputed, so neither can disagree with the
   registers.
