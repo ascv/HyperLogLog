@@ -83,6 +83,8 @@ Changelog
   prefix being hashed for inputs of 4 GiB or more.
 * Fixed register indexes being cut down to 26 bits in sparse representation,
   which stored values in the wrong registers when `p` was above 26.
+* Fixed reads and writes of register 0 also accessing the byte before the
+  register array in dense representation.
 * Fixed a crash when pickling runs out of memory, and a crash and memory leaks
   when `__init__()` is called again on an existing `HyperLogLog`.
 * Fixed `size()` returning a wrong number when `p` was above 30.

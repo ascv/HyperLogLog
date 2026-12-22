@@ -48,215 +48,69 @@ typedef struct {
 
 /* ========================== Dense representation ========================= */
 /*
- * Since register values will never exceed 64 we store them using only 6 bits.
- * This encoding is diagrammed below:
+ * Register values never exceed 63, so they are stored using 6 bits each. The
+ * registers are laid out one after another, highest bit first. Four registers
+ * take up three bytes:
  *
- *          b0        b1        b2        b3
- *          /         /         /         /
- *     +---------+---------+---------+---------+
- *     |0000 0011|1111 0011|0110 1110|1111 1011|
- *     +---------+---------+---------+---------+
- *      |_____||_____| |_____||_____| |_____|
- *         |      |       |      |       |
- *       offset   m1      m2     m3     m4
+ *          b0        b1        b2
+ *     +---------+---------+---------+
+ *     |0000 0011|1111 0011|0110 1110|
+ *     +---------+---------+---------+
+ *      |_____||______||______||_____|
+ *         m0      m1      m2     m3
  *
  *      b = bytes, m = registers
- *
- * The first six bits in b0 are an unused offset. With the exception of byte
- * aligned registers (e.g. m4), registers will have bits in consecutive bytes.
- * For example, the register m2 has bits in b1 and b2. The higher order bits
- * of m2 are in b1 and the lower order bytes of m2 are in the b2.
  *
  * Getting a register
  * ------------------
  *
- * Suppose we want to get register m2 (e.g. m=2). First we determine the
- * indices of the enclosing bytes:
+ * The first bit of register m is bit 6*m, so a register starts in byte
+ * 6*m/8 and may continue in the next one. We read both bytes as a 16 bit
+ * window. For example, m2 starts at bit 12, which is bit 4 of byte b1:
  *
- *     left byte  = (6*m + 6)/8 - 1                                         (1)
- *                = 1
- *
- *     right byte = left byte + 1                                           (2)
- *                = 2
- *
- * Next we compute the number of bits of m2 in each byte. The number of right
- * bits is:
- *
- *     rb = right bits                                                      (3)
- *        = (6*m + 6) % 8
- *        = 2
- *
- *     lb = left bits                                                       (4)
- *        = 6 - rb
- *        = 4
- *
- * This result is diagrammed below:
- *
- *         b1         b2
- *          \         /
+ *          b1        b2
  *     +---------+---------+
  *     |1111 0011|0110 1110|
  *     +---------+---------+
  *           ^^^^ ^^
- *           /      \
- *       left bits  right bits
+ *            m2 = "001101"
  *
- *       m2 = "001101"
- *
- * Move the left bits into the higher order positions:
- *
- *     +---------+
- *     |1111 0011|   <-- b1
- *     |1100 1100|   <-- b1 << rb
- *     +---------+
- *
- * Move the right bits to the lower order position:
- *
- *     +---------+
- *     |0110 1110|   <-- b2
- *     |0000 0001|   <-- b2 >> (8 - rb)
- *     +---------+
- *
- * Bitwise OR the two bytes, b1 | b2:
- *
- *     +---------+
- *     |1100 1100|  <-- b1
- *     |0000 0001|  <-- b2
- *     |1100 1101|  <-- b1 | b2
- *     +---------+
- *
- * Finally use a mask to remove the bits not part of m2:
- *
- *     +---------+
- *     |1100 1101|  <-- b1 | b2
- *     |0011 1111|  <-- mask to isolate the register bits
- *     |0000 1101|  <-- m2 = b1 & mask
- *     +---------+
+ * The register is preceded by offset = (6*m) % 8 bits and followed by
+ * shift = 16 - 6 - offset bits. Shifting the window right by shift bits and
+ * masking the lowest 6 bits gives the value.
  *
  * Setting a register
  * ------------------
  *
- * Setting a register is similar to getting a register. We determine the
- * enclosing bytes using (1) and (2). Then the bits of each byte is
- * computed using (3) and (4). Continuing the previous example using register
- * m2, at this point we should have:
+ * Clear the 6 bits in the window, OR in the new value at the same position
+ * and write both bytes back.
  *
- *         b1         b2
- *          \         /
- *     +---------+---------+
- *     |1111 0011|0110 1110|
- *     +---------+---------+
- *           ^^^^ ^^
- *           /      \
- *       left bits  right bits
- *
- *       lb = 4, rb = 2
- *       m2 = "001101"
- *
- * Let N be the value we want to set. Suppose we want to set m2 to 7 (N=7). We
- * start by zeroing out the left bits of m in b1 and the rights bits of m in
- * b2:
- *
- *     +---------+
- *     |1111 0011|  <- b1
- *     |0011 1100|  <- b1 = b1 >> lb
- *     |1111 0000|  <- b1 = b1 << lb
- *     |0110 1110|  <- b2
- *     |1011 1000|  <- b2 = b2 << rb
- *     |0010 1110|  <- b2 = b2 >> rb
- *     +---------+
- *
- * Now that we have made space for m2, we need to set the new bits. We can get
- * new bits by simplying shifting N:
- *
- *      new right bits
- *            \
- *            vv
- *    +---------+
- *    |0000 0111|  <- N=7
- *    +---------+
- *       ^^ ^^
- *        \ /
- *    new left bits
- *
- *    nlb = new left bits
- *        = N >> rb
- *        = 7 >> 2
- *
- *    nrb = new right bits
- *        = N << (8 - rb)
- *        = 7 << 6
- *
- * We can now set the left byte b1 using bitwise OR:
- *
- *    +---------+
- *    |1111 0000|  <- b1
- *    |0000 0001|  <- nlb
- *    |1111 0001|  <- b1 | nlb
- *    +---------+
- *
- * Setting the right byte b2 using bitwise OR:
- *
- *    +---------+
- *    |0010 1110|  <- b2
- *    |1100 0000|  <- nrb
- *    |1110 1110|  <- b2 | nrb
- *    +---------+
- *
- * The bytes have been updated so we're done. The final result is shown
- * below:
- *
- *         b1         b2
- *          \         /
- *     +---------+---------+
- *     |1111 0001|1110 1110|
- *     +---------+---------+
- *           ^^^^ ^^
- *           /      \
- *       left bits  right bits
- *
- *       lb = 4, rb = 2
- *       m2 = "000111"
+ * The last register ends in the last byte, so the window extends one byte
+ * past the registers. The array has a byte of padding for this.
  */
 
 
 /* Get register m. */
 static inline uint64_t getDenseRegister(uint64_t m, uint8_t* regs)
 {
-    uint64_t nBits = 6*m + 6;
-    uint64_t bytePos = nBits/8 - 1;
-    uint8_t leftByte = regs[bytePos];
-    uint8_t rightByte = regs[bytePos + 1];
-    uint8_t nrb = (uint8_t) (nBits % 8);
-    uint8_t reg;
+    uint64_t bytePos = 6*m/8;
+    unsigned shift = 10 - (6*m) % 8;
+    unsigned window = (unsigned)regs[bytePos] << 8 | regs[bytePos + 1];
 
-    leftByte <<= nrb; /* Move left bits into high order spots */
-    rightByte >>= (8 - nrb); /* Move rights bits into the low order spots */
-    reg = leftByte | rightByte; /* OR the result to get the register */
-    reg &= 63; /* Get rid of the 2 extra bits */
-
-    return (uint64_t) reg;
+    return (window >> shift) & 63;
 }
 
 
 /* Set register m to n. */
 static inline void setDenseRegister(uint64_t m, uint8_t n, uint8_t* regs)
 {
-    uint64_t nBits = 6*m + 6;
-    uint64_t bytePos = nBits/8 - 1;
-    uint8_t nrb = (uint8_t) (nBits % 8);
-    uint8_t nlb = 6 - nrb;
-    uint8_t leftByte = regs[bytePos];
-    uint8_t rightByte = regs[bytePos + 1];
+    uint64_t bytePos = 6*m/8;
+    unsigned shift = 10 - (6*m) % 8;
+    unsigned window = (unsigned)regs[bytePos] << 8 | regs[bytePos + 1];
 
-    leftByte >>= nlb;
-    leftByte <<= nlb;
-    rightByte <<= nrb;
-    rightByte >>= nrb;
-    leftByte |= (n >> nrb); /* Set the new left bits */
-    rightByte |= (n << (8 - nrb)); /* Set the new right bits */
-    regs[bytePos] = leftByte;
-    regs[bytePos + 1] = rightByte;
+    window = (window & ~(63u << shift)) | (unsigned)n << shift;
+    regs[bytePos] = (uint8_t)(window >> 8);
+    regs[bytePos + 1] = (uint8_t)window;
 }
 
 
