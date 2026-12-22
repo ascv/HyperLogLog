@@ -15,7 +15,11 @@
 
 #include "murmur2.h"
 
-uint64_t MurmurHash64A ( const void * key, int len, uint64_t seed )
+// Note: len is uint64_t here rather than int as in the reference
+// implementation, so that inputs of 2 GiB or more are hashed in full.
+// Hashes of shorter inputs are unchanged.
+
+uint64_t MurmurHash64A ( const void * key, uint64_t len, uint64_t seed )
 {
   const uint64_t m = 0xc6a4a7935bd1e995;
   const int r = 47;

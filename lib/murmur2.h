@@ -26,7 +26,7 @@ typedef unsigned __int64 uint64_t;
 
 //-----------------------------------------------------------------------------
 
-uint64_t MurmurHash64A      ( const void * key, int len, uint64_t seed );
+uint64_t MurmurHash64A      ( const void * key, uint64_t len, uint64_t seed );
 
 //-----------------------------------------------------------------------------
 
