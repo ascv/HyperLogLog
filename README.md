@@ -45,6 +45,10 @@ Changelog
   always returned `False`.
 * `merge()` and `intersection_cardinality()` now raise `ValueError` if the two
   HyperLogLogs have different seeds. The result used to be meaningless.
+* HyperLogLogs with `p` above 26 always use dense representation, so their
+  registers are allocated up front (96 MiB for `p=27`). Sparse HyperLogLogs of
+  this size that were pickled in 3.x can't be loaded, because their registers
+  were already wrong (see bug fixes).
 * Unpickling now validates the pickled state and raises `ValueError` or
   `TypeError` if it does not describe a valid `HyperLogLog`. Objects pickled
   in 3.0 load as before.
@@ -77,6 +81,10 @@ Changelog
   registers.
 * Fixed a crash when adding or hashing an input of 2 GiB or more, and only a
   prefix being hashed for inputs of 4 GiB or more.
+* Fixed register indexes being cut down to 26 bits in sparse representation,
+  which stored values in the wrong registers when `p` was above 26.
+* Fixed `p=63` allocating a single byte for the registers in dense
+  representation.
 * Fixed the constructor accepting some values of `p` that are out of range.
   For example, `p=65548` was treated as `p=12`.
 * The register histogram is now rebuilt from the registers when unpickling,
@@ -286,6 +294,8 @@ a sorted dynamic array of packed 4-byte entries is used to store only registers
 that have been set (e.g. have a non-zero value). When the array's allocated
 memory would exceed the equivalent dense storage, the `HyperLogLog` switches
 to dense representation where registers are stored individually using 6 bits.
+
+Sparse representation is only used when `p` is 26 or less.
 
 Sparse representation can be disabled using the `sparse` flag:
 ```

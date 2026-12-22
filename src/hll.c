@@ -19,6 +19,8 @@ typedef uint32_t SparseEntry;
 
 #define SPARSE_INDEX(e) ((uint32_t)(e) >> 6)
 #define SPARSE_FSB(e)   ((uint8_t)((e) & 0x3F))
+/* Largest p whose register indexes fit in the 26 index bits of an entry */
+#define SPARSE_MAX_P 26
 #define SPARSE_ENTRY(idx, fsb) (((uint32_t)(idx) << 6) | ((uint32_t)(fsb) & 0x3F))
 
 typedef struct {
@@ -401,10 +403,19 @@ void flushRegisterBuffer(HyperLogLog* self)
 }
 
 
+/* Gets the number of bytes needed to store size registers of 6 bits each,
+ * plus one byte of padding. size is a power of 2 and at least 4. Dividing
+ * first keeps the result from overflowing for the largest sizes. */
+static inline uint64_t denseSize(uint64_t size)
+{
+    return (size/4)*3 + 1;
+}
+
+
 /* Transforms a HyperLogLog from sparse to dense representation.
  * Returns 0 on success, -1 on allocation failure (sets MemoryError). */
 int transformToDense(HyperLogLog* self) {
-    uint64_t bytes = (self->size*6)/8 + 1;
+    uint64_t bytes = denseSize(self->size);
     self->registers = (uint8_t*)calloc(bytes, sizeof(uint8_t));
 
     if (self->registers == NULL) {
@@ -499,7 +510,7 @@ static inline int setRegister(HyperLogLog* self, uint64_t index, uint8_t newFsb)
         /* Switch to dense when the sparse array allocation exceeds
          * the dense representation size. This triggers right after a
          * buffer flush doubles the capacity past the threshold. */
-        uint64_t denseBytes = (self->size * 6) / 8 + 1;
+        uint64_t denseBytes = denseSize(self->size);
         if (self->sparseCapacity * sizeof(SparseEntry) >= denseBytes) {
             if (transformToDense(self) < 0) {
                 return -1;
@@ -904,7 +915,7 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
     self->sparseRegisters = NULL;
     self->sparseBuffer = NULL;
 
-    if (sparse) {
+    if (sparse && p <= SPARSE_MAX_P) {
         self->isSparse = 1;
 
         if (maxSparseListSize > 0) {
@@ -937,7 +948,7 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
 
         self->sparseBuffer = (SparseEntry*)malloc(sizeof(SparseEntry) * self->maxBufferSize);
     } else {
-        uint64_t bytes = (self->size*6)/8 + 1;
+        uint64_t bytes = denseSize(self->size);
         self->registers = (uint8_t*)calloc(bytes, sizeof(uint8_t));
 
         if (self->registers == NULL) {
@@ -1025,7 +1036,7 @@ static int mergeSparse(HyperLogLog* self, HyperLogLog* other)
     self->sparseCount = needed - dupes;
 
     /* Check if we should convert to dense */
-    uint64_t denseBytes = (self->size * 6) / 8 + 1;
+    uint64_t denseBytes = denseSize(self->size);
     if (self->sparseCapacity * sizeof(SparseEntry) >= denseBytes) {
         if (transformToDense(self) < 0) {
             return -1;
@@ -1319,6 +1330,14 @@ static PyObject* HyperLogLog_set_state(HyperLogLog* self, PyObject* state)
     if (getStateValue(dump, 0, &isSparse) < 0) return NULL;
     if (getStateValue(dump, 1, &added) < 0) return NULL;
     if (getStateValue(dump, 2, &sparseCount) < 0) return NULL;
+
+    /* Versions before 4.0 used sparse representation here but cut register
+     * indexes down to 26 bits, so the registers can't be recovered. */
+    if (isSparse && self->p > SPARSE_MAX_P) {
+        PyErr_Format(PyExc_ValueError,
+            "sparse state is not supported for p > %d", SPARSE_MAX_P);
+        return NULL;
+    }
 
     /* The register storage was allocated by the constructor */
     if ((isSparse != 0) != (self->isSparse != 0)) {
