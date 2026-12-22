@@ -55,7 +55,8 @@ The library uses a hybrid sparse/dense approach:
 from HLL import HyperLogLog
 
 hll = HyperLogLog(p=12)  # 2^p registers (default p=12 = 4096 registers)
-hll.add('data')          # Add item
+hll.add('data')          # Add item (returns None)
+hll.add_many(['a', 'b']) # Add every item of an iterable
 hll.cardinality()        # Get estimate (returns int)
 hll.merge(other_hll)     # Merge another HyperLogLog (must have same p)
 hll.hash('data')         # Get Murmur64A hash value
