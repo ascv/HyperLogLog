@@ -901,8 +901,17 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
         return -1;
     }
 
-    self->p = (unsigned short)p;
+    /* __init__() can be called again on an initialized object */
+    free(self->histogram);
+    free(self->registers);
+    free(self->sparseRegisters);
+    free(self->sparseBuffer);
 
+    self->p = (unsigned short)p;
+    self->isSparse = 0;
+    self->bufferSize = 0;
+    self->maxListSize = 0;
+    self->maxBufferSize = 0;
     self->added = 0;
     self->cache = 0;
     self->isCached = 0;
@@ -910,10 +919,16 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
     self->sparseCapacity = 0;
     self->size = 1UL << self->p;
     self->histogram = (uint64_t*)calloc(65, sizeof(uint64_t)); /* Keep a count of register values */
-    self->histogram[0] = self->size; /* Set the zeroes count */
     self->registers = NULL;
     self->sparseRegisters = NULL;
     self->sparseBuffer = NULL;
+
+    if (self->histogram == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+
+    self->histogram[0] = self->size; /* Set the zeroes count */
 
     if (sparse && p <= SPARSE_MAX_P) {
         self->isSparse = 1;
@@ -1238,6 +1253,7 @@ static PyObject* HyperLogLog_reduce(HyperLogLog* self)
     }
 
     state = PyList_New(dumpSize);
+    if (state == NULL) return NULL;
 
     for (uint64_t i = 0; i < dumpSize; i++) {
         val = Py_BuildValue("k", 0);
