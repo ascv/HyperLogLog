@@ -170,6 +170,17 @@ class TestLargePrecision(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not supported for p > 26'):
             HyperLogLog(p=27).__setstate__(state)
 
+    def test_counts_above_32_bits(self):
+        # calloc() reserves the registers (1.5 and 3 GiB) without touching them
+        for p in (31, 32):
+            with self.subTest(p=p):
+                try:
+                    hll = HyperLogLog(p=p)
+                except MemoryError:
+                    self.skipTest('not enough memory')
+                self.assertEqual(hll.size(), 2**p)
+                self.assertEqual(hll._histogram()[0], 2**p)
+
     def test_size_calculation_does_not_overflow(self):
         # 6 * 2^63 is zero modulo 2^64
         for p in (61, 62, 63):
