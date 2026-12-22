@@ -63,7 +63,6 @@ class Benchmarks:
     """The benchmarks. Each `bench_*` method prepares its inputs and returns
     (function to time, number of operations the function performs)."""
 
-    SPARSE_ELEMENTS = 1000  # few enough that a sketch stays sparse
     QUERY_SKETCHES = 1000   # sketches queried per cardinality benchmark
     MERGE_SKETCHES = 50     # sketches merged into per merge benchmark
 
@@ -71,6 +70,11 @@ class Benchmarks:
         self.HyperLogLog = HyperLogLog
         self.n = elements
         self.p = precision
+
+        # Few enough elements that two sparse sketches merged together are
+        # still sparse: the sorted array then takes at most a third of the
+        # dense size. Setups check this, since it cannot hold for small p.
+        self.sparse_elements = max(1, 2**precision // 32)
 
         rnd = random.Random(1)
         self.bytes_keys = [rnd.getrandbits(128).to_bytes(16, 'little')
@@ -91,15 +95,23 @@ class Benchmarks:
         self.fill(hll, offset, self.n)
         return hll
 
-    def sparse(self, offset=0):
+    def sparse(self, offset=0, flush=True):
+        """A sparse sketch. Additions to a sparse sketch wait in a buffer
+        until it fills or the sketch is queried, merged or pickled. With
+        `flush` the buffer is emptied here, so that a benchmark does not
+        time that as well."""
         hll = self.new(sparse=True)
-        self.fill(hll, offset, self.SPARSE_ELEMENTS)
+        self.fill(hll, offset, self.sparse_elements)
 
-        if not hll._get_meta()['is_sparse']:
-            raise Skip('%d elements do not stay sparse at p=%d'
-                       % (self.SPARSE_ELEMENTS, self.p))
+        if flush:
+            hll.cardinality()
 
+        self.require_sparse(hll)
         return hll
+
+    def require_sparse(self, hll):
+        if not hll._get_meta()['is_sparse']:
+            raise Skip('sketches do not stay sparse at p=%d' % self.p)
 
     @staticmethod
     def fill(hll, offset, count):
@@ -115,7 +127,7 @@ class Benchmarks:
         of one sketch would repeat the same sequence of branches every time,
         which the branch predictor learns, and the timings stop being
         representative."""
-        step = max(self.n, self.SPARSE_ELEMENTS)
+        step = max(self.n, self.sparse_elements)
         return [make(offset=(first + i) * step) for i in range(count)]
 
     # -- inserts ----------------------------------------------------------
@@ -158,22 +170,32 @@ class Benchmarks:
 
     # -- cardinality ------------------------------------------------------
 
-    def cardinality_uncached(self, hll):
-        # Copies made by unpickling one that has never been queried, so that
-        # none of them holds a cached estimate.
-        blob = pickle.dumps(hll)
-        sketches = [pickle.loads(blob) for _ in range(self.QUERY_SKETCHES)]
-
+    @staticmethod
+    def query_each(sketches):
         def run():
             for sketch in sketches:
                 sketch.cardinality()
         return run, len(sketches)
 
     def bench_cardinality_dense_uncached(self):
-        return self.cardinality_uncached(self.dense())
+        # Copies made by unpickling a sketch that has never been queried, so
+        # that none of them holds a cached estimate.
+        blob = pickle.dumps(self.dense())
+        return self.query_each(
+            [pickle.loads(blob) for _ in range(self.QUERY_SKETCHES)])
 
-    def bench_cardinality_sparse_uncached(self):
-        return self.cardinality_uncached(self.sparse())
+    def bench_cardinality_sparse_with_flush(self):
+        # The first query of a sparse sketch also has to sort and merge its
+        # buffer of pending additions. Unpickled copies would not do, since
+        # pickling empties the buffer.
+        sketches = self.distinct(
+            lambda offset: self.sparse(offset, flush=False),
+            self.QUERY_SKETCHES)
+
+        if sketches[0]._get_meta()['buffer_size'] == 0:
+            raise Skip('sparse sketches have nothing buffered at p=%d' % self.p)
+
+        return self.query_each(sketches)
 
     def bench_cardinality_cached(self):
         hll = self.dense()
@@ -188,8 +210,14 @@ class Benchmarks:
 
     # -- merge ------------------------------------------------------------
 
-    def merge(self, make_target, source):
+    def merge(self, make_target, source, stays_sparse=False):
         targets = self.distinct(make_target, self.MERGE_SKETCHES)
+
+        if stays_sparse:
+            # Otherwise the benchmark would time a conversion to dense.
+            probe = self.distinct(make_target, 1, first=len(targets) + 1)[0]
+            probe.merge(source)
+            self.require_sparse(probe)
 
         def run():
             for sketch in targets:
@@ -200,7 +228,7 @@ class Benchmarks:
         return self.merge(self.dense, self.dense())
 
     def bench_merge_sparse_into_sparse(self):
-        return self.merge(self.sparse, self.sparse())
+        return self.merge(self.sparse, self.sparse(), stays_sparse=True)
 
     def bench_merge_sparse_into_dense(self):
         return self.merge(self.dense, self.sparse())
