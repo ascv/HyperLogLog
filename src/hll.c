@@ -629,15 +629,38 @@ static void HyperLogLog_dealloc(HyperLogLog* self)
 }
 
 
-/* Add an element. */
-static PyObject* HyperLogLog_add(HyperLogLog* self, PyObject* args)
+/* Add an element. Registered as METH_O: the element is passed directly
+ * rather than in an argument tuple, which avoids the tuple allocation and
+ * format string parsing on every call. Accepts bytes, str (hashed as UTF-8)
+ * and any other object exporting a contiguous buffer. */
+static PyObject* HyperLogLog_add(HyperLogLog* self, PyObject* item)
 {
     const char* data;
     Py_ssize_t dataLen;
     uint64_t hash, index, newFsb;
+    Py_buffer view;
 
-    if (!PyArg_ParseTuple(args, "s#", &data, &dataLen)) return NULL;
+    view.obj = NULL; /* Only set when the buffer protocol path is taken */
+
+    if (PyBytes_Check(item)) {
+        data = PyBytes_AS_STRING(item);
+        dataLen = PyBytes_GET_SIZE(item);
+    } else if (PyUnicode_Check(item)) {
+        data = PyUnicode_AsUTF8AndSize(item, &dataLen);
+        if (data == NULL) return NULL;
+    } else if (PyObject_CheckBuffer(item)) {
+        if (PyObject_GetBuffer(item, &view, PyBUF_SIMPLE) < 0) return NULL;
+        data = (const char*)view.buf;
+        dataLen = view.len;
+    } else {
+        PyErr_Format(PyExc_TypeError,
+            "add() argument must be str or a bytes-like object, not %.200s",
+            Py_TYPE(item)->tp_name);
+        return NULL;
+    }
+
     hash = MurmurHash64A((void*)data, dataLen, self->seed);
+    PyBuffer_Release(&view); /* No-op when view.obj is NULL */
 
     index = (hash >> (64 - self->p)); /* Use the first p bits as an index */
     newFsb = hash << self->p; /* Remove the first p bits */
@@ -1178,7 +1201,7 @@ static PyMemberDef HyperLogLog_members[] = {
 
 
 static PyMethodDef HyperLogLog_methods[] = {
-    {"add", (PyCFunction)HyperLogLog_add, METH_VARARGS,
+    {"add", (PyCFunction)HyperLogLog_add, METH_O,
      "Add an element."
     },
     {"add_range", (PyCFunction)HyperLogLog_add_range, METH_VARARGS,
