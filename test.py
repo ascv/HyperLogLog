@@ -859,10 +859,10 @@ class TestState(unittest.TestCase):
         cls, args, state = hll.__reduce__()
         self.assertEqual((cls, args), (HyperLogLog, (8, 5, 1)))
         tokens = (1 << 6 | 2).to_bytes(4, 'little') + (0x2000003 << 6 | 38).to_bytes(4, 'little')
-        self.assertEqual(state, (2, 2, 1, tokens))
+        self.assertEqual(state, (2, 2, 1, tokens, 0.0))
 
         hll = HyperLogLog(p=2, sparse=False)
-        self.assertEqual(hll.__reduce__()[2], (2, 0, 0, bytes(3)))
+        self.assertEqual(hll.__reduce__()[2], (2, 0, 0, bytes(3), 0.0))
 
     def test_invalid_states_are_rejected(self):
         def token(index, fsb):
@@ -872,23 +872,26 @@ class TestState(unittest.TestCase):
         registers = bytes(3072)
         cases = [
             (True, (), ValueError),
-            (True, (1, 0, 1, tokens), ValueError),
-            (True, (3, 0, 1, tokens), ValueError),
-            (True, ('2', 0, 1, tokens), TypeError),
-            (True, (2, 0, 1), ValueError),
-            (True, (2, 0, 1, tokens, 0), ValueError),
-            (True, (2, -1, 1, tokens), OverflowError),
-            (True, (2, 0, 0, registers), ValueError),
-            (True, (2, 0, 1, bytearray(tokens)), TypeError),
-            (True, (2, 0, 1, tokens[:-1]), ValueError),
-            (True, (2, 0, 1, token(2, 1) + token(1, 1)), ValueError),
-            (True, (2, 0, 1, token(1, 1) + token(1, 2)), ValueError),
-            (True, (2, 0, 1, token(1, 0)), ValueError),
-            (True, (2, 0, 1, token(1, 40)), ValueError),
-            (False, (2, 0, 1, tokens), ValueError),
-            (False, (2, 0, 0, registers[:-1]), ValueError),
-            (False, (2, 0, 0, registers + b'\0'), ValueError),
-            (False, (2, 0, 0, b'\xff' * 3072), ValueError),
+            (True, (1, 0, 1, tokens, 0.0), ValueError),
+            (True, (3, 0, 1, tokens, 0.0), ValueError),
+            (True, ('2', 0, 1, tokens, 0.0), TypeError),
+            (True, (2, 0, 1, tokens), ValueError),
+            (True, (2, 0, 1, tokens, 0.0, 0), ValueError),
+            (True, (2, -1, 1, tokens, 0.0), OverflowError),
+            (True, (2, 0, 0, registers, 0.0), ValueError),
+            (True, (2, 0, 1, bytearray(tokens), 0.0), TypeError),
+            (True, (2, 0, 1, tokens[:-1], 0.0), ValueError),
+            (True, (2, 0, 1, token(2, 1) + token(1, 1), 0.0), ValueError),
+            (True, (2, 0, 1, token(1, 1) + token(1, 2), 0.0), ValueError),
+            (True, (2, 0, 1, token(1, 0), 0.0), ValueError),
+            (True, (2, 0, 1, token(1, 40), 0.0), ValueError),
+            (False, (2, 0, 1, tokens, 0.0), ValueError),
+            (False, (2, 0, 0, registers[:-1], 0.0), ValueError),
+            (False, (2, 0, 0, registers + b'\0', 0.0), ValueError),
+            (False, (2, 0, 0, b'\xff' * 3072, 0.0), ValueError),
+            (False, (2, 0, 0, registers, -1.0), ValueError),
+            (False, (2, 0, 0, registers, float('nan')), ValueError),
+            (False, (2, 0, 0, registers, '1'), TypeError),
             (False, 5, TypeError),
         ]
 
@@ -907,13 +910,13 @@ class TestState(unittest.TestCase):
     def test_valid_edge_states(self):
         hll = HyperLogLog(p=12)
         hll.__setstate__((2, 0, 1, (1 << 6 | 1).to_bytes(4, 'little')
-                                   + (2 << 6 | 39).to_bytes(4, 'little')))
+                                   + (2 << 6 | 39).to_bytes(4, 'little'), 0.0))
         self.assertEqual(hll.cardinality(), 2)
 
     def test_too_many_tokens_become_dense(self):
         tokens = b''.join((i << 6 | 1).to_bytes(4, 'little') for i in range(5000))
         hll = HyperLogLog(p=12)
-        hll.__setstate__((2, 0, 1, tokens))
+        hll.__setstate__((2, 0, 1, tokens, 0.0))
         self.assertFalse(hll._get_meta()['is_sparse'])
         self.assertEqual(sum(hll._histogram()), hll.size())
 
@@ -1054,6 +1057,148 @@ class TestTokens(unittest.TestCase):
         self.assertEqual(hll._get_meta()['max_buffer_size'], 1)
         hll.add_many(['a', 'b', 'c'])
         self.assertEqual(hll.cardinality(), 3)
+
+
+class TestMartingale(unittest.TestCase):
+
+    def reference(self, p, values, seed=314):
+        """The estimate computed from its definition for dense sketches."""
+        q = 64 - p
+        hll = HyperLogLog(p=p, seed=seed, sparse=False)
+        registers = [0] * 2**p
+        estimate = 0.0
+        for value in values:
+            h = hll.hash(value)
+            index = h >> q
+            fsb = q - (h & (2**q - 1)).bit_length() + 1
+            if fsb > registers[index]:
+                estimate += 2**p / sum(2.0**-r for r in registers if r <= q)
+                registers[index] = fsb
+        return estimate
+
+    def test_matches_definition(self):
+        for p, n in ((2, 5000), (4, 5000), (7, 3000)):
+            with self.subTest(p=p):
+                values = [str(i) for i in range(n)]
+                hll = HyperLogLog(p=p, sparse=False)
+                hll.add_many(values + values)  # duplicates do not count
+                state = hll.__reduce__()[2]
+                self.assertAlmostEqual(state[4] / self.reference(p, values), 1, places=12)
+                self.assertEqual(hll.cardinality(method='martingale'), round(state[4]))
+
+    def test_saturated_registers(self):
+        # The change probability gets as small as 2^-62 / 4 here
+        values = [murmur64a_preimage(index << 62 | rest, 314)
+                  for rest in (2, 1, 0) for index in range(4)]
+        hll = HyperLogLog(p=2, sparse=False)
+        for i, value in enumerate(values, 1):
+            hll.add(value)
+            self.assertAlmostEqual(
+                hll.__reduce__()[2][4] / self.reference(2, values[:i]), 1, places=12)
+        hll.cardinality()
+        hll.cardinality('martingale')
+        self.assertEqual(pickle.loads(pickle.dumps(hll)).registers(), hll.registers())
+
+    def errors(self, sketches, n):
+        def rms(method):
+            return (sum((h.cardinality(method) / n - 1)**2 for h in sketches)
+                    / len(sketches))**0.5
+        return rms('martingale'), rms('default')
+
+    def test_more_accurate_than_default(self):
+        # The seeds are fixed, so this can't fail at random. The expected
+        # errors at p=10 are 2.6% and 3.25%.
+        for sparse in (True, False):
+            sketches = []
+            for seed in range(400):
+                hll = HyperLogLog(p=10, seed=seed, sparse=sparse)
+                hll.add_range(0, 20000)
+                sketches.append(hll)
+            martingale, default = self.errors(sketches, 20000)
+            self.assertLess(martingale, 0.9 * default)
+            self.assertAlmostEqual(martingale, 0.026, delta=0.004)
+
+    def test_equals_default_while_sparse(self):
+        hll = HyperLogLog(p=12)
+        self.assertEqual(hll.cardinality('martingale'), 0)
+        hll.add_range(0, 700)
+        self.assertTrue(hll._get_meta()['is_sparse'])
+        self.assertEqual(hll.cardinality('martingale'), hll.cardinality())
+
+    def test_starts_from_the_sparse_estimate(self):
+        hll = HyperLogLog(p=12)
+        hll.add_range(0, 769)
+        self.assertAlmostEqual(hll.cardinality('martingale'), 769, delta=1)
+        self.assertFalse(hll._get_meta()['is_sparse'])
+
+    def test_default_is_unaffected(self):
+        a = HyperLogLog(p=10)
+        b = HyperLogLog(p=10)
+        values = [str(i) for i in range(5000)]
+        a.add_many(values)
+        b.add_many(values[::-1])
+        a.cardinality('martingale')
+        self.assertEqual(a.cardinality(), b.cardinality())
+        self.assertEqual(a.cardinality(), a.cardinality(method='default'))
+
+    def test_merge_restarts_from_the_registers(self):
+        for sparse in (True, False):
+            with self.subTest(sparse=sparse):
+                a = HyperLogLog(p=10, sparse=sparse)
+                b = HyperLogLog(p=10, sparse=sparse)
+                a.add_range(0, 5000)
+                b.add_range(3000, 5000)
+                a.merge(b)
+                self.assertEqual(a.cardinality('martingale'), a.cardinality())
+                a.add_range(8000, 5000)
+                self.assertAlmostEqual(a.cardinality('martingale'), 13000, delta=1500)
+
+    def test_merge_without_changes_keeps_the_estimate(self):
+        a = HyperLogLog(p=10)
+        b = HyperLogLog(p=10)
+        a.add_range(0, 5000)
+        b.add_range(0, 1000)
+        before = a.cardinality('martingale')
+        for other in (HyperLogLog(p=10), b, a):
+            a.merge(other)
+            self.assertEqual(a.cardinality('martingale'), before)
+
+    def test_sparse_merge_that_becomes_dense(self):
+        a = HyperLogLog(p=12)
+        b = HyperLogLog(p=12)
+        a.add_range(0, 700)
+        b.add_range(300, 700)
+        a.merge(b)
+        self.assertFalse(a._get_meta()['is_sparse'])
+        self.assertAlmostEqual(a.cardinality('martingale'), 1000, delta=1)
+
+    def test_pickle(self):
+        for n in (100, 5000):
+            hll = HyperLogLog(p=10)
+            hll.add_range(0, n)
+            restored = pickle.loads(pickle.dumps(hll))
+            for start in (n, 2 * n):
+                self.assertEqual(restored.cardinality('martingale'),
+                                 hll.cardinality('martingale'))
+                hll.add_range(start, n)
+                restored.add_range(start, n)
+
+    def test_legacy_pickle_starts_from_the_registers(self):
+        hll = HyperLogLog(p=10, sparse=False)
+        hll.add_range(0, 5000)
+        restored = HyperLogLog(p=10, sparse=False)
+        restored.__setstate__(legacy_state(hll, sparse=False))
+        self.assertEqual(restored.cardinality('martingale'), hll.cardinality())
+
+    def test_arguments(self):
+        hll = HyperLogLog(p=10)
+        for method in ('', 'Martingale', 'martingale '):
+            with self.assertRaises(ValueError):
+                hll.cardinality(method)
+        for args, kwargs in (((None,), {}), ((b'martingale',), {}), ((), {'x': 'default'}),
+                             (('default', 'default'), {}), (('default',), {'method': 'default'})):
+            with self.assertRaises(TypeError):
+                hll.cardinality(*args, **kwargs)
 
 
 class TestHash(unittest.TestCase):
