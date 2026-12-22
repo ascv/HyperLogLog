@@ -1230,64 +1230,140 @@ static PyObject* HyperLogLog_seed(HyperLogLog* self)
 }
 
 
-/* De-serialization method used to restore pickled objects. */
+/* Reads element i of a state list as an unsigned integer. The caller must
+ * have checked that i is in range. Returns 0 on success, -1 on failure (sets
+ * an exception). */
+static int getStateValue(PyObject* list, Py_ssize_t i, uint64_t* value)
+{
+    unsigned long long v = PyLong_AsUnsignedLongLong(PyList_GET_ITEM(list, i));
+
+    if (v == (unsigned long long)-1 && PyErr_Occurred()) return -1;
+
+    *value = (uint64_t)v;
+    return 0;
+}
+
+
+/* De-serialization method used to restore pickled objects.
+ *
+ * The state is validated in full before the object is modified, so a state
+ * that is rejected leaves the object as it was. The serialized histogram
+ * (elements 7-71) and cardinality cache (elements 3-4) are not loaded: the
+ * histogram is rebuilt from the registers so that the two always agree, and
+ * the estimate is recomputed on the next call to cardinality(). */
 static PyObject* HyperLogLog_set_state(HyperLogLog* self, PyObject* state)
 {
-
     PyObject* dump;
-    PyObject* valPtr;
-    unsigned long val;
+    uint64_t isSparse, added, sparseCount, val;
+    uint64_t histogram[65] = {0};
+    uint64_t maxFsb = 64 - self->p + 1; /* Largest valid register value */
 
     if (!PyArg_ParseTuple(state, "O:setstate", &dump)) return NULL;
 
-    self->isSparse = (bool) PyLong_AsUnsignedLong(PyList_GetItem(dump, 0));
-    self->added    = PyLong_AsUnsignedLong(PyList_GetItem(dump, 1));
-    self->sparseCount = PyLong_AsUnsignedLong(PyList_GetItem(dump, 2));
-    self->isCached = (bool) PyLong_AsUnsignedLong(PyList_GetItem(dump, 3));
-    self->cache    = PyLong_AsUnsignedLong(PyList_GetItem(dump, 4));
-
-    uint64_t dumpSize = self->isSparse ? self->sparseCount : self->size;
-    dumpSize += 65 + 7;
-
-    /* The serialized histogram (elements 7-71) is not loaded. The histogram
-     * is rebuilt from the registers below so that the two always agree, even
-     * if the state was edited or written by a release with a histogram bug. */
-    memset(self->histogram, 0, 65 * sizeof(uint64_t));
-
-    if (self->isSparse) {
-        uint64_t index;
-        uint64_t fsb;
-        PyObject *lst = NULL;
-
-        /* Allocate exact capacity for the deserialized entries */
-        self->sparseCapacity = self->sparseCount;
-        self->sparseRegisters = (SparseEntry*)malloc(
-            self->sparseCapacity * sizeof(SparseEntry));
-
-        for (uint64_t i = 0; i < self->sparseCount; i++) {
-            lst = PyList_GetItem(dump, 72 + i);
-            index = PyLong_AsUnsignedLong(PyList_GetItem(lst, 0));
-            fsb = PyLong_AsUnsignedLong(PyList_GetItem(lst, 1));
-
-            self->sparseRegisters[i] = SPARSE_ENTRY(index, fsb);
-            self->histogram[SPARSE_FSB(self->sparseRegisters[i])]++;
-        }
-
-        /* Registers without a sparse entry are zero */
-        if (self->size > self->sparseCount) {
-            self->histogram[0] += self->size - self->sparseCount;
-        }
-    } else {
-        for (uint64_t i = 65 + 7; i < dumpSize; i++) {
-            valPtr = PyList_GetItem(dump, i);
-            val = PyLong_AsUnsignedLong(valPtr);
-            setDenseRegister(i - 72, (uint8_t)val, self->registers);
-            self->histogram[getDenseRegister(i - 72, self->registers)]++;
-        }
+    if (!PyList_Check(dump)) {
+        PyErr_SetString(PyExc_TypeError, "state must be a list");
+        return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    if (PyList_GET_SIZE(dump) < 65 + 7) {
+        PyErr_SetString(PyExc_ValueError, "state is too short");
+        return NULL;
+    }
+
+    if (getStateValue(dump, 0, &isSparse) < 0) return NULL;
+    if (getStateValue(dump, 1, &added) < 0) return NULL;
+    if (getStateValue(dump, 2, &sparseCount) < 0) return NULL;
+
+    /* The register storage was allocated by the constructor */
+    if ((isSparse != 0) != (self->isSparse != 0)) {
+        PyErr_SetString(PyExc_ValueError,
+            "state representation does not match the constructor arguments");
+        return NULL;
+    }
+
+    if (self->isSparse) {
+        SparseEntry* entries;
+
+        if (sparseCount > self->size ||
+            (uint64_t)PyList_GET_SIZE(dump) != sparseCount + 65 + 7) {
+            PyErr_SetString(PyExc_ValueError, "state has the wrong number of registers");
+            return NULL;
+        }
+
+        /* Allocate exact capacity for the deserialized entries */
+        entries = (SparseEntry*)malloc((sparseCount ? sparseCount : 1) * sizeof(SparseEntry));
+
+        if (entries == NULL) {
+            PyErr_NoMemory();
+            return NULL;
+        }
+
+        for (uint64_t i = 0; i < sparseCount; i++) {
+            PyObject* pair = PyList_GET_ITEM(dump, 72 + i);
+            uint64_t index, fsb;
+
+            if (!PyList_Check(pair) || PyList_GET_SIZE(pair) != 2) {
+                PyErr_SetString(PyExc_ValueError,
+                    "sparse registers must be [index, value] lists");
+                free(entries);
+                return NULL;
+            }
+
+            if (getStateValue(pair, 0, &index) < 0 || getStateValue(pair, 1, &fsb) < 0) {
+                free(entries);
+                return NULL;
+            }
+
+            /* Entries are sorted by index and hold non-zero registers */
+            if (index >= self->size || fsb == 0 || fsb > maxFsb ||
+                (i > 0 && index <= SPARSE_INDEX(entries[i - 1]))) {
+                PyErr_SetString(PyExc_ValueError, "state has an invalid sparse register");
+                free(entries);
+                return NULL;
+            }
+
+            entries[i] = SPARSE_ENTRY(index, fsb);
+            histogram[fsb]++;
+        }
+
+        histogram[0] = self->size - sparseCount; /* The rest are zero */
+
+        free(self->sparseRegisters);
+        self->sparseRegisters = entries;
+        self->sparseCount = sparseCount;
+        self->sparseCapacity = sparseCount;
+        self->bufferSize = 0;
+    } else {
+        if ((uint64_t)PyList_GET_SIZE(dump) != self->size + 65 + 7) {
+            PyErr_SetString(PyExc_ValueError, "state has the wrong number of registers");
+            return NULL;
+        }
+
+        for (uint64_t i = 0; i < self->size; i++) {
+            if (getStateValue(dump, 72 + i, &val) < 0) return NULL;
+
+            if (val > maxFsb) {
+                PyErr_SetString(PyExc_ValueError, "state has an invalid register value");
+                return NULL;
+            }
+
+            histogram[val]++;
+        }
+
+        for (uint64_t i = 0; i < self->size; i++) {
+            val = PyLong_AsUnsignedLongLong(PyList_GET_ITEM(dump, 72 + i));
+            setDenseRegister(i, (uint8_t)val, self->registers);
+        }
+
+        self->sparseCount = 0;
+    }
+
+    memcpy(self->histogram, histogram, sizeof(histogram));
+    self->added = added;
+    self->isCached = 0;
+    self->cache = 0;
+
+    Py_RETURN_NONE;
 }
 
 
