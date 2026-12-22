@@ -831,6 +831,45 @@ static PyObject* HyperLogLog_hash(HyperLogLog* self, PyObject* item)
 }
 
 
+/* Converts the seed argument to a 64 bit seed (an "O&" converter).
+ *
+ * Seeds are 0 to 2^64 - 1. Versions before 4.0 parsed the seed as a C int, so
+ * a negative seed was stored as its unsigned 32 bit equivalent but pickled as
+ * the negative number. Those values keep their meaning so that existing
+ * pickles hash the same way. Returns 1 on success, 0 on failure (sets an
+ * exception). */
+static int convertSeed(PyObject* arg, void* seed)
+{
+    int overflow;
+    long long value;
+    PyObject* number = PyNumber_Index(arg);
+
+    if (number == NULL) return 0;
+
+    value = PyLong_AsLongLongAndOverflow(number, &overflow);
+
+    if (overflow > 0) { /* 2^63 or more */
+        unsigned long long large = PyLong_AsUnsignedLongLong(number);
+
+        if (large != (unsigned long long)-1 || !PyErr_Occurred()) {
+            *(uint64_t*)seed = (uint64_t)large;
+            Py_DECREF(number);
+            return 1;
+        }
+
+        PyErr_Clear(); /* Replaced by the message below */
+    } else if (overflow == 0 && value >= INT32_MIN) {
+        *(uint64_t*)seed = value < 0 ? (uint64_t)(uint32_t)value : (uint64_t)value;
+        Py_DECREF(number);
+        return 1;
+    }
+
+    Py_DECREF(number);
+    PyErr_SetString(PyExc_OverflowError, "seed must be between 0 and 2**64 - 1");
+    return 0;
+}
+
+
 static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
 {
     static char* kwlist[] = {"p", "seed", "sparse", "max_sparse_list_size", "max_sparse_buffer_size", NULL};
@@ -841,7 +880,7 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
     self->seed = 314;  /* Chosen arbitrarily */
     self->p = 12;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|iiikk", kwlist, &self->p, &self->seed, &sparse, &maxSparseListSize, &maxSparseBufferSize)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|iO&ikk", kwlist, &self->p, convertSeed, &self->seed, &sparse, &maxSparseListSize, &maxSparseBufferSize)) {
         return -1;
     }
 
@@ -1212,7 +1251,8 @@ static PyObject* HyperLogLog_reduce(HyperLogLog* self)
         }
     }
 
-    PyObject* args = Py_BuildValue("(iii)", self->p, self->seed, self->isSparse);
+    PyObject* args = Py_BuildValue("(iKi)", (int)self->p,
+        (unsigned long long)self->seed, (int)self->isSparse);
     return Py_BuildValue("(ONN)", Py_TYPE(self), args, state);
 }
 
@@ -1220,7 +1260,7 @@ static PyObject* HyperLogLog_reduce(HyperLogLog* self)
 /* Gets the seed value used in the Murmur hash. */
 static PyObject* HyperLogLog_seed(HyperLogLog* self)
 {
-    return Py_BuildValue("k", self->seed);
+    return PyLong_FromUnsignedLongLong(self->seed);
 }
 
 

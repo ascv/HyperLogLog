@@ -123,6 +123,54 @@ class TestHyperLogLogConstructor(unittest.TestCase):
         self.assertNotEqual(hll.hash('test'), hll2.hash('test'))
 
 
+class TestSeed(unittest.TestCase):
+
+    def test_full_64_bit_range(self):
+        for seed in (0, 2**31 - 1, 2**31, 2**32, 2**63 - 1, 2**63, 2**64 - 1):
+            with self.subTest(seed=seed):
+                self.assertEqual(HyperLogLog(5, seed=seed).seed(), seed)
+
+    def test_high_bits_change_the_hash(self):
+        low = HyperLogLog(5, seed=7)
+        high = HyperLogLog(5, seed=7 + 2**32)
+        self.assertNotEqual(low.hash('data'), high.hash('data'))
+
+    def test_hash_matches_murmur64a(self):
+        target = 0x0123456789abcdef
+        for seed in (314, 2**31, 2**64 - 1):
+            with self.subTest(seed=seed):
+                key = murmur64a_preimage(target, seed)
+                self.assertEqual(HyperLogLog(5, seed=seed).hash(key), target)
+
+    def test_pickle_preserves_large_seeds(self):
+        for seed in (2**31, 2**32 + 1, 2**64 - 1):
+            for sparse in (True, False):
+                with self.subTest(seed=seed, sparse=sparse):
+                    hll = HyperLogLog(5, seed=seed, sparse=sparse)
+                    hll.add('data')
+                    restored = pickle.loads(pickle.dumps(hll))
+                    self.assertEqual(restored.seed(), seed)
+                    self.assertEqual(restored.hash('data'), hll.hash('data'))
+                    self.assertEqual(restored.registers(), hll.registers())
+
+    def test_negative_32_bit_seeds_keep_their_3x_meaning(self):
+        # 3.x pickles hold these seeds as negative numbers
+        self.assertEqual(HyperLogLog(5, seed=-1).seed(), 2**32 - 1)
+        self.assertEqual(HyperLogLog(5, seed=-2**31).seed(), 2**31)
+
+    def test_out_of_range(self):
+        for seed in (2**64, 2**100, -2**31 - 1, -2**63, -2**100):
+            with self.subTest(seed=seed):
+                with self.assertRaisesRegex(OverflowError, 'seed must be'):
+                    HyperLogLog(5, seed=seed)
+
+    def test_type_check(self):
+        for seed in (1.5, '1', None):
+            with self.subTest(seed=seed):
+                with self.assertRaises(TypeError):
+                    HyperLogLog(5, seed=seed)
+
+
 def murmur64a_preimage(target, seed):
     """Returns the 8 byte key whose MurmurHash64A hash is `target`."""
     m = 0xc6a4a7935bd1e995
