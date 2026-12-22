@@ -629,6 +629,20 @@ static void HyperLogLog_dealloc(HyperLogLog* self)
 }
 
 
+/* Get the register value for a hash: the position of the first set bit in
+ * the 64 - p bits that follow the index bits, counting from 1.
+ *
+ * When all of those bits are zero the value is 64 - p + 1, the largest a
+ * register can hold. The sentinel bit placed just below them enforces this.
+ * Without it clz() would count on into the p bits vacated by the shift and
+ * return up to 65, which does not fit in a 6 bit register. */
+static inline uint64_t hashRank(uint64_t hash, uint64_t p)
+{
+    uint64_t rest = (hash << p) | (1ULL << (p - 1));
+    return (uint64_t)clz(rest) + 1;
+}
+
+
 /* Get a pointer to, and the length of, the bytes to hash for an element.
  * Accepts bytes, str (hashed as UTF-8) and any other object exporting a
  * contiguous buffer. Returns 0 on success, -1 on failure (sets an exception).
@@ -677,8 +691,7 @@ static PyObject* HyperLogLog_add(HyperLogLog* self, PyObject* item)
     PyBuffer_Release(&view);
 
     index = (hash >> (64 - self->p)); /* Use the first p bits as an index */
-    newFsb = hash << self->p; /* Remove the first p bits */
-    newFsb = clz(newFsb) + 1; /* Find the first set bit in the remaining bits */
+    newFsb = hashRank(hash, self->p); /* First set bit in the remaining bits */
     int updated = setRegister(self, index, (uint8_t)newFsb);
 
     if (updated < 0) return NULL;
@@ -703,8 +716,7 @@ static PyObject* HyperLogLog_add_range(HyperLogLog* self, PyObject* args)
         uint64_t val = start + i;
         uint64_t hash = MurmurHash64A((void*)&val, 8, self->seed);
         uint64_t index = (hash >> (64 - self->p));
-        uint64_t newFsb = hash << self->p;
-        newFsb = clz(newFsb) + 1;
+        uint64_t newFsb = hashRank(hash, self->p);
         if (setRegister(self, index, (uint8_t)newFsb) < 0) return NULL;
     }
 
