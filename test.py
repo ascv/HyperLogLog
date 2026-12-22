@@ -123,6 +123,22 @@ class TestHyperLogLogConstructor(unittest.TestCase):
         self.assertNotEqual(hll.hash('test'), hll2.hash('test'))
 
 
+class TestPrecisionRange(unittest.TestCase):
+
+    def test_out_of_range(self):
+        # The large values equal 12 when truncated to 16 bits
+        for p in (-1, 0, 1, 64, 2**16 + 12, 2**17 + 12, 12 - 2**16):
+            for sparse in (True, False):
+                with self.subTest(p=p, sparse=sparse):
+                    with self.assertRaisesRegex(ValueError, 'p is out of range'):
+                        HyperLogLog(p=p, sparse=sparse)
+
+    def test_in_range(self):
+        for p in (2, 12, 16):
+            with self.subTest(p=p):
+                self.assertEqual(HyperLogLog(p=p).size(), 2**p)
+
+
 class TestSeed(unittest.TestCase):
 
     def test_full_64_bit_range(self):
