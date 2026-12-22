@@ -23,6 +23,61 @@ class TestAdd(unittest.TestCase):
         except Exception as ex:
             self.fail('failed to add bytes: %s' % ex)
 
+    def test_add_str_and_bytes_are_equivalent(self):
+        a = HyperLogLog(5, sparse=False)
+        b = HyperLogLog(5, sparse=False)
+
+        for i in range(200):
+            s = 'item-\u00e9-%d' % i
+            a.add(s)
+            b.add(s.encode('utf-8'))
+
+        self.assertEqual(a.registers(), b.registers())
+
+    def test_add_embedded_null(self):
+        a = HyperLogLog(5, sparse=False)
+        b = HyperLogLog(5, sparse=False)
+        a.add('a\0b')
+        b.add('a')
+        self.assertNotEqual(a.registers(), b.registers())
+
+    def test_add_bytes_like(self):
+        expected = HyperLogLog(5, sparse=False)
+        expected.add(b'some bytes')
+
+        for item in (bytearray(b'some bytes'), memoryview(b'some bytes')):
+            hll = HyperLogLog(5, sparse=False)
+            hll.add(item)
+            self.assertEqual(hll.registers(), expected.registers())
+
+    def test_add_releases_buffer(self):
+        item = bytearray(b'some bytes')
+        self.hll.add(item)
+        item.append(1)  # raises BufferError if the export was not released
+
+    def test_add_type_check(self):
+        for item in (123, 1.5, None, ['a'], object()):
+            with self.assertRaises(TypeError):
+                self.hll.add(item)
+
+    def test_add_non_contiguous_buffer(self):
+        with self.assertRaises(BufferError):
+            self.hll.add(memoryview(b'abcdef')[::2])
+
+    def test_add_invalid_unicode(self):
+        with self.assertRaises(UnicodeEncodeError):
+            self.hll.add('\ud800')
+
+    def test_add_argument_count(self):
+        with self.assertRaises(TypeError):
+            self.hll.add()
+
+        with self.assertRaises(TypeError):
+            self.hll.add('a', 'b')
+
+        with self.assertRaises(TypeError):
+            self.hll.add(data='a')
+
     def test_return_value_indicates_register_update(self):
 
         # Dense representation returns change status
