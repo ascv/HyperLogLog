@@ -139,6 +139,46 @@ class TestPrecisionRange(unittest.TestCase):
                 self.assertEqual(HyperLogLog(p=p).size(), 2**p)
 
 
+class TestLargePrecision(unittest.TestCase):
+
+    def test_sparse_up_to_26(self):
+        self.assertTrue(HyperLogLog(p=26)._get_meta()['is_sparse'])
+
+    def test_registers_are_kept_around_the_sparse_limit(self):
+        # Dense registers for p=27 take 96 MiB, but only touched pages are used
+        for p in (26, 27):
+            with self.subTest(p=p):
+                hll = HyperLogLog(p=p)
+                expected = {}
+                for i in range(1000):
+                    value = hll.hash(str(i))
+                    index = value >> (64 - p)
+                    rest = value & (2**(64 - p) - 1)
+                    fsb = 64 - p - rest.bit_length() + 1
+                    expected[index] = max(fsb, expected.get(index, 0))
+                    hll.add(str(i))
+                actual = {i: hll.get_register(i) for i in expected}
+                self.assertEqual(actual, expected)
+
+    def test_dense_above_26(self):
+        for sparse in (True, False):
+            hll = HyperLogLog(p=27, sparse=sparse)
+            self.assertFalse(hll._get_meta()['is_sparse'])
+
+    def test_sparse_state_above_26_is_rejected(self):
+        state = HyperLogLog(p=12).__reduce__()[2]
+        with self.assertRaisesRegex(ValueError, 'not supported for p > 26'):
+            HyperLogLog(p=27).__setstate__(state)
+
+    def test_size_calculation_does_not_overflow(self):
+        # 6 * 2^63 is zero modulo 2^64
+        for p in (61, 62, 63):
+            for sparse in (True, False):
+                with self.subTest(p=p, sparse=sparse):
+                    with self.assertRaises(MemoryError):
+                        HyperLogLog(p=p, sparse=sparse)
+
+
 class TestSeed(unittest.TestCase):
 
     def test_full_64_bit_range(self):
