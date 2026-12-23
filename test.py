@@ -1367,6 +1367,16 @@ class TestFingerprints(unittest.TestCase):
             copy.merge(hll)
             self.assertEqual(copy.intersection_cardinality(hll), hll.cardinality())
 
+    def test_state_has_the_number_of_fingerprint_bits(self):
+        for sparse in (True, False):
+            hll = HyperLogLog(p=4, sparse=sparse, fingerprints=True)
+            hll.add('x')
+            _, args, state = hll.__reduce__()
+            self.assertEqual((args[5], state[3]), (6, 6))
+            for bits in (0, 1, 5, 7, 10):
+                with self.assertRaises(ValueError):
+                    hll.__setstate__(state[:3] + (bits,) + state[4:])
+
     def test_rejects_state_of_the_other_kind(self):
         for sparse in (True, False):
             hll = HyperLogLog(p=4, sparse=sparse, fingerprints=True)
@@ -1382,20 +1392,20 @@ class TestFingerprints(unittest.TestCase):
             return (index << 12 | rank << 6 | fingerprint).to_bytes(4, 'little')
 
         hll = HyperLogLog(p=4, fingerprints=True)
-        hll.__setstate__((2, 2, 1, 1, token(5, 1, 0) + token(5, 1, 1), 0.0))
+        hll.__setstate__((2, 2, 1, 6, token(5, 1, 0) + token(5, 1, 1), 0.0))
         self.assertEqual(hll.cardinality(), 2)
         for data in (token(5, 0, 1), token(5, 46, 0), token(5, 1, 1)*2,
                      token(5, 1, 1) + token(5, 1, 0), b'123'):
             with self.assertRaises(ValueError):
-                hll.__setstate__((2, 2, 1, 1, data, 0.0))
+                hll.__setstate__((2, 2, 1, 6, data, 0.0))
 
         dense = HyperLogLog(p=2, sparse=False, fingerprints=True)
         for value in (1, 63, 64 << 6 | 1):  # A fingerprint without a rank
             data = (value & 4095).to_bytes(6, 'big')
             with self.assertRaises(ValueError):
-                dense.__setstate__((2, 1, 0, 1, data, 0.0))
+                dense.__setstate__((2, 1, 0, 6, data, 0.0))
         with self.assertRaises(ValueError):
-            dense.__setstate__((2, 1, 0, 1, bytes(3), 0.0))  # 6 bit registers
+            dense.__setstate__((2, 1, 0, 6, bytes(3), 0.0))  # 6 bit registers
         with self.assertRaises(ValueError):
             dense.__setstate__([0, 0, 0] + [0]*69 + [0]*4)  # From 3.x
 
