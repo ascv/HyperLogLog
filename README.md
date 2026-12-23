@@ -74,6 +74,7 @@ Changelog
   objects that export a contiguous buffer.
 * `seed` accepts the full 64 bit range, 0 to 2^64 - 1. Seeds above 2^31 - 1
   used to raise `OverflowError`.
+* Added wheels for Python 3.14.
 * Added `benchmark.py` for timing inserts, cardinality, merge and pickling,
   and for comparing two builds.
 
