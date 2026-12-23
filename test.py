@@ -892,12 +892,12 @@ class TestState(unittest.TestCase):
         for target in (1 << 38 | 1 << 36, 0x2000003 << 38 | 1):
             hll.add(murmur64a_preimage(target, 5))
         cls, args, state = hll.__reduce__()
-        self.assertEqual((cls, args), (HyperLogLog, (8, 5, 1)))
+        self.assertEqual((cls, args), (HyperLogLog, (8, 5, 1, 0, 0, 0)))
         tokens = (1 << 6 | 2).to_bytes(4, 'little') + (0x2000003 << 6 | 38).to_bytes(4, 'little')
-        self.assertEqual(state, (2, 2, 1, tokens, 0.0))
+        self.assertEqual(state, (2, 2, 1, 0, tokens, 0.0))
 
         hll = HyperLogLog(p=2, sparse=False)
-        self.assertEqual(hll.__reduce__()[2], (2, 0, 0, bytes(3), 0.0))
+        self.assertEqual(hll.__reduce__()[2], (2, 0, 0, 0, bytes(3), 0.0))
 
     def test_invalid_states_are_rejected(self):
         def token(index, fsb):
@@ -910,23 +910,23 @@ class TestState(unittest.TestCase):
             (True, (1, 0, 1, tokens, 0.0), ValueError),
             (True, (3, 0, 1, tokens, 0.0), ValueError),
             (True, ('2', 0, 1, tokens, 0.0), TypeError),
-            (True, (2, 0, 1, tokens), ValueError),
-            (True, (2, 0, 1, tokens, 0.0, 0), ValueError),
-            (True, (2, -1, 1, tokens, 0.0), OverflowError),
-            (True, (2, 0, 0, registers, 0.0), ValueError),
-            (True, (2, 0, 1, bytearray(tokens), 0.0), TypeError),
-            (True, (2, 0, 1, tokens[:-1], 0.0), ValueError),
-            (True, (2, 0, 1, token(2, 1) + token(1, 1), 0.0), ValueError),
-            (True, (2, 0, 1, token(1, 1) + token(1, 2), 0.0), ValueError),
-            (True, (2, 0, 1, token(1, 0), 0.0), ValueError),
-            (True, (2, 0, 1, token(1, 40), 0.0), ValueError),
-            (False, (2, 0, 1, tokens, 0.0), ValueError),
-            (False, (2, 0, 0, registers[:-1], 0.0), ValueError),
-            (False, (2, 0, 0, registers + b'\0', 0.0), ValueError),
-            (False, (2, 0, 0, b'\xff' * 3072, 0.0), ValueError),
-            (False, (2, 0, 0, registers, -1.0), ValueError),
-            (False, (2, 0, 0, registers, float('nan')), ValueError),
-            (False, (2, 0, 0, registers, '1'), TypeError),
+            (True, (2, 0, 1, 0, tokens), ValueError),
+            (True, (2, 0, 1, 0, tokens, 0.0, 0), ValueError),
+            (True, (2, -1, 1, 0, tokens, 0.0), OverflowError),
+            (True, (2, 0, 0, 0, registers, 0.0), ValueError),
+            (True, (2, 0, 1, 0, bytearray(tokens), 0.0), TypeError),
+            (True, (2, 0, 1, 0, tokens[:-1], 0.0), ValueError),
+            (True, (2, 0, 1, 0, token(2, 1) + token(1, 1), 0.0), ValueError),
+            (True, (2, 0, 1, 0, token(1, 1) + token(1, 2), 0.0), ValueError),
+            (True, (2, 0, 1, 0, token(1, 0), 0.0), ValueError),
+            (True, (2, 0, 1, 0, token(1, 40), 0.0), ValueError),
+            (False, (2, 0, 1, 0, tokens, 0.0), ValueError),
+            (False, (2, 0, 0, 0, registers[:-1], 0.0), ValueError),
+            (False, (2, 0, 0, 0, registers + b'\0', 0.0), ValueError),
+            (False, (2, 0, 0, 0, b'\xff' * 3072, 0.0), ValueError),
+            (False, (2, 0, 0, 0, registers, -1.0), ValueError),
+            (False, (2, 0, 0, 0, registers, float('nan')), ValueError),
+            (False, (2, 0, 0, 0, registers, '1'), TypeError),
             (False, 5, TypeError),
         ]
 
@@ -944,14 +944,14 @@ class TestState(unittest.TestCase):
 
     def test_valid_edge_states(self):
         hll = HyperLogLog(p=12)
-        hll.__setstate__((2, 0, 1, (1 << 6 | 1).to_bytes(4, 'little')
+        hll.__setstate__((2, 0, 1, 0, (1 << 6 | 1).to_bytes(4, 'little')
                                    + (2 << 6 | 39).to_bytes(4, 'little'), 0.0))
         self.assertEqual(hll.cardinality(), 2)
 
     def test_too_many_tokens_become_dense(self):
         tokens = b''.join((i << 6 | 1).to_bytes(4, 'little') for i in range(5000))
         hll = HyperLogLog(p=12)
-        hll.__setstate__((2, 0, 1, tokens, 0.0))
+        hll.__setstate__((2, 0, 1, 0, tokens, 0.0))
         self.assertFalse(hll._get_meta()['is_sparse'])
         self.assertEqual(sum(hll._histogram()), hll.size())
 
@@ -1182,7 +1182,7 @@ class TestJointLikelihood(unittest.TestCase):
         bits = ''.join(format(value, '06b') for value in values)
         data = int(bits, 2) << (-len(bits) % 8)
         state = list(hll.__reduce__()[2])
-        state[3] = data.to_bytes((len(bits) + 7)//8, 'big')
+        state[4] = data.to_bytes((len(bits) + 7)//8, 'big')
         hll.__setstate__(tuple(state))
         self.assertEqual(list(hll.registers()), list(values))
         return hll
@@ -1228,6 +1228,178 @@ class TestJointLikelihood(unittest.TestCase):
             self.assertAlmostEqual(hll.intersection_cardinality(hll), hll.cardinality(), delta=1)
 
 
+class TestFingerprints(unittest.TestCase):
+
+    def pair(self, p, n, m, overlap, seed=314, **kwargs):
+        a = HyperLogLog(p=p, seed=seed, fingerprints=True, **kwargs)
+        b = HyperLogLog(p=p, seed=seed, fingerprints=True, **kwargs)
+        a.add_range(0, n)
+        b.add_range(n - overlap, m)
+        return a, b
+
+    def values(self, hll):
+        """The rank and fingerprint of each register."""
+        dense = HyperLogLog(p=hll.size().bit_length() - 1, seed=hll.seed(),
+                            sparse=False, fingerprints=True)
+        dense.merge(hll)
+        data = dense.__reduce__()[2][4]
+        bits = int.from_bytes(data, 'big')
+        size = hll.size()
+        values = [bits >> 12*(size - 1 - i) & 4095 for i in range(size)]
+        return [(value >> 6, value & 63) for value in values]
+
+    def expected_values(self, hll, p, elements):
+        values = [(0, 0)]*2**p
+        for element in elements:
+            h = hll.hash(element)
+            rest = h & (2**(64 - p) - 1)
+            index = h >> (64 - p)
+            values[index] = max(values[index], (65 - p - rest.bit_length(), h & 63))
+        return values
+
+    def test_registers_hold_the_largest_rank_and_fingerprint(self):
+        for p, n in ((2, 5), (4, 100), (10, 200), (10, 5000), (12, 1000)):
+            elements = [str(i) for i in range(n)]
+            for sparse in (True, False):
+                with self.subTest(p=p, n=n, sparse=sparse):
+                    hll = HyperLogLog(p=p, sparse=sparse, fingerprints=True)
+                    hll.add_many(elements)
+                    self.assertEqual(self.values(hll),
+                                     self.expected_values(hll, p, elements))
+
+    def test_registers_and_estimate_are_the_same_as_without(self):
+        for n in (0, 1, 100, 100000):
+            plain = HyperLogLog(p=10, sparse=False)
+            hll = HyperLogLog(p=10, sparse=False, fingerprints=True)
+            plain.add_range(0, n)
+            hll.add_range(0, n)
+            self.assertEqual(hll.registers(), plain.registers())
+            self.assertEqual(hll._histogram(), plain._histogram())
+            self.assertEqual(hll.cardinality(), plain.cardinality())
+            self.assertEqual(hll.get_register(7), plain.get_register(7))
+            self.assertFalse(plain._get_meta()['fingerprints'])
+            self.assertTrue(hll._get_meta()['fingerprints'])
+
+    def test_result_does_not_depend_on_how_it_was_built(self):
+        for n in (300, 1500, 1600, 20000):
+            whole = HyperLogLog(p=12, fingerprints=True)
+            whole.add_range(0, n)
+            parts = []
+            for i in range(4):
+                part = HyperLogLog(p=12, fingerprints=True, sparse=i != 2 or n < 1537,
+                                   max_sparse_buffer_size=i*10 + 1)
+                part.add_range(i*n//5, 2*n//5 + 1)
+                parts.append(pickle.loads(pickle.dumps(part)))
+            merged = parts.pop()
+            while parts:
+                merged.merge(parts.pop())
+            whole.add_range(n, n//5 + 1)
+            merged.add_range(0, n + n//5 + 1)
+            with self.subTest(n=n):
+                self.assertEqual(merged.__reduce__()[2][4], whole.__reduce__()[2][4])
+                self.assertEqual(merged.cardinality(), whole.cardinality())
+
+    def test_switches_to_dense_after_twice_as_many_elements(self):
+        hll = HyperLogLog(p=12, fingerprints=True)
+        hll.add_range(0, 1536)
+        self.assertEqual(hll.cardinality(), 1536)
+        self.assertTrue(hll._get_meta()['is_sparse'])
+        hll.add_range(1536, 1)
+        hll.cardinality()
+        self.assertFalse(hll._get_meta()['is_sparse'])
+
+    def test_sparse_up_to_p_20(self):
+        self.assertTrue(HyperLogLog(p=20, fingerprints=True)._get_meta()['is_sparse'])
+        self.assertFalse(HyperLogLog(p=21, fingerprints=True)._get_meta()['is_sparse'])
+        a, b = self.pair(20, 300000, 300000, 1000)
+        self.assertTrue(a._get_meta()['is_sparse'])
+        self.assertAlmostEqual(a.cardinality(), 300000, delta=100)
+        self.assertAlmostEqual(a.intersection_cardinality(b), 1000, delta=100)
+
+    def test_sparse_intersection_is_nearly_exact(self):
+        for seed in range(10):
+            for n, overlap in ((700, 7), (1500, 0), (1500, 15), (1500, 1500)):
+                a, b = self.pair(12, n, n, overlap, seed)
+                self.assertAlmostEqual(a.intersection_cardinality(b), overlap, delta=1)
+
+    def test_intersection_error(self):
+        # The limits lie between the errors with and without fingerprints
+        for n, m, overlap, limit in ((100000, 100000, 0, 200),
+                                     (100000, 100000, 2000, 550),
+                                     (100000, 1000000, 1000, 900)):
+            total = 0
+            for seed in range(60):
+                a, b = self.pair(12, n, m, overlap, seed)
+                result = a.intersection_cardinality(b)
+                self.assertEqual(result, b.intersection_cardinality(a))
+                total += (result - overlap)**2
+            with self.subTest(n=n, m=m, overlap=overlap):
+                self.assertLess(math.sqrt(total/60), limit)
+
+    def test_martingale_error(self):
+        # 0.71/sqrt(m) is 1.1% and 0.83/sqrt(m) is 1.3%. The mean of 1000
+        # squares varies by about 4%.
+        total = 0
+        for seed in range(1000):
+            hll = HyperLogLog(p=12, seed=seed, sparse=False, fingerprints=True)
+            hll.add_range(0, 20000)
+            total += (hll.cardinality(method='martingale')/20000 - 1)**2
+        self.assertLess(math.sqrt(total/1000), 0.012)
+
+    def test_needs_fingerprints_in_both(self):
+        for sparse in (True, False):
+            a = HyperLogLog(p=8, sparse=sparse, fingerprints=True)
+            b = HyperLogLog(p=8, sparse=sparse)
+            for method in (a.merge, a.intersection_cardinality):
+                with self.assertRaisesRegex(ValueError, 'fingerprints'):
+                    method(b)
+            with self.assertRaisesRegex(ValueError, 'fingerprints'):
+                b.merge(a)
+
+    def test_pickle(self):
+        for n in (0, 100, 100000):
+            hll = HyperLogLog(p=10, seed=2**63, fingerprints=True)
+            hll.add_range(0, n)
+            copy = pickle.loads(pickle.dumps(hll))
+            self.assertEqual(copy.__reduce__(), hll.__reduce__())
+            self.assertEqual(copy._get_meta()['fingerprints'], 1)
+            self.assertEqual(copy.cardinality('martingale'), hll.cardinality('martingale'))
+            copy.merge(hll)
+            self.assertEqual(copy.intersection_cardinality(hll), hll.cardinality())
+
+    def test_rejects_state_of_the_other_kind(self):
+        for sparse in (True, False):
+            hll = HyperLogLog(p=4, sparse=sparse, fingerprints=True)
+            plain = HyperLogLog(p=4, sparse=sparse)
+            hll.add('x')
+            plain.add('x')
+            for a, b in ((hll, plain), (plain, hll)):
+                with self.assertRaises(ValueError):
+                    a.__setstate__(b.__reduce__()[2])
+
+    def test_rejects_invalid_states(self):
+        def token(index, rank, fingerprint):
+            return (index << 12 | rank << 6 | fingerprint).to_bytes(4, 'little')
+
+        hll = HyperLogLog(p=4, fingerprints=True)
+        hll.__setstate__((2, 2, 1, 1, token(5, 1, 0) + token(5, 1, 1), 0.0))
+        self.assertEqual(hll.cardinality(), 2)
+        for data in (token(5, 0, 1), token(5, 46, 0), token(5, 1, 1)*2,
+                     token(5, 1, 1) + token(5, 1, 0), b'123'):
+            with self.assertRaises(ValueError):
+                hll.__setstate__((2, 2, 1, 1, data, 0.0))
+
+        dense = HyperLogLog(p=2, sparse=False, fingerprints=True)
+        for value in (1, 63, 64 << 6 | 1):  # A fingerprint without a rank
+            data = (value & 4095).to_bytes(6, 'big')
+            with self.assertRaises(ValueError):
+                dense.__setstate__((2, 1, 0, 1, data, 0.0))
+        with self.assertRaises(ValueError):
+            dense.__setstate__((2, 1, 0, 1, bytes(3), 0.0))  # 6 bit registers
+        with self.assertRaises(ValueError):
+            dense.__setstate__([0, 0, 0] + [0]*69 + [0]*4)  # From 3.x
+
+
 class TestMartingale(unittest.TestCase):
 
     def reference(self, p, values, seed=314):
@@ -1252,8 +1424,8 @@ class TestMartingale(unittest.TestCase):
                 hll = HyperLogLog(p=p, sparse=False)
                 hll.add_many(values + values)  # duplicates do not count
                 state = hll.__reduce__()[2]
-                self.assertAlmostEqual(state[4] / self.reference(p, values), 1, places=12)
-                self.assertEqual(hll.cardinality(method='martingale'), round(state[4]))
+                self.assertAlmostEqual(state[5] / self.reference(p, values), 1, places=12)
+                self.assertEqual(hll.cardinality(method='martingale'), round(state[5]))
 
     def test_saturated_registers(self):
         # The change probability gets as small as 2^-62 / 4 here
@@ -1263,7 +1435,7 @@ class TestMartingale(unittest.TestCase):
         for i, value in enumerate(values, 1):
             hll.add(value)
             self.assertAlmostEqual(
-                hll.__reduce__()[2][4] / self.reference(2, values[:i]), 1, places=12)
+                hll.__reduce__()[2][5] / self.reference(2, values[:i]), 1, places=12)
         hll.cardinality()
         hll.cardinality('martingale')
         self.assertEqual(pickle.loads(pickle.dumps(hll)).registers(), hll.registers())

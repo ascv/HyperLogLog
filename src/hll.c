@@ -14,18 +14,15 @@
 #include "structmember.h"
 #include "../lib/murmur2.h"
 
-/* A sparse entry is a 32 bit hash token: bits 31..6 hold the first 26 bits of
- * the hash and bits 5..0 the position of the first set bit in the rest. */
+/* A sparse entry is a 32 bit hash token: the first bits of the hash, followed
+ * by a value as it is stored in the registers. See "Sparse representation". */
 typedef uint32_t SparseEntry;
 
-#define SPARSE_INDEX(e) ((uint32_t)(e) >> 6)
-#define SPARSE_FSB(e)   ((uint8_t)((e) & 0x3F))
-#define SPARSE_ENTRY(idx, fsb) (((uint32_t)(idx) << 6) | ((uint32_t)(fsb) & 0x3F))
+/* Number of bits for the position of the first set bit, called the rank */
+#define RANK_BITS 6
 
-/* Number of index bits in a token. Also the largest p that can be sparse,
- * since the register index is taken from these bits. */
-#define TOKEN_BITS 26
-#define TOKEN_MAX_FSB (64 - TOKEN_BITS + 1)
+/* Number of fingerprint bits per register, if they are used */
+#define FINGERPRINT_BITS 6
 
 typedef struct {
     PyObject_HEAD
@@ -38,6 +35,12 @@ typedef struct {
     uint64_t added; /* Number of elements added */
     bool isCached; /* If the cache is up to date */
     bool isSparse; /* If sparse encoding is currently in use */
+
+    /* Layout of the registers and tokens, see setLayout() */
+    unsigned char fingerprintBits; /* Fingerprint bits per register, 0 if unused */
+    unsigned char valueBits; /* Bits per register */
+    unsigned char tokenBits; /* Index bits in a token. The largest p that can be
+                                sparse, as the register index is part of them */
 
     /* Fields used by the martingale estimator, only kept up to date when dense */
     double martingale; /* Cardinality estimate */
@@ -54,11 +57,52 @@ typedef struct {
 } HyperLogLog;
 
 
+/* ============================ Register values ============================ */
+/*
+ * The value of a register is the rank, which is the position of the first set
+ * bit in the hash bits after the register index. A HyperLogLog can also store
+ * a fingerprint with it, the last 6 bits of the hash [HyperMinHash]:
+ *
+ *     value = rank << fingerprintBits | fingerprint
+ *
+ * As usual a register keeps the largest value. The rank comes first, so it is
+ * the same as without fingerprints. Among the elements with that rank the
+ * largest fingerprint is kept. Because this is a maximum too, adding and
+ * merging work as before. If two registers have the same value it is likely
+ * from the same element, which makes small intersections easier to estimate.
+ *
+ * A register without elements has the value 0.
+ */
+
+
+/* Sets how registers and tokens are stored. */
+static inline void setLayout(HyperLogLog* self, bool fingerprints)
+{
+    self->fingerprintBits = fingerprints ? FINGERPRINT_BITS : 0;
+    self->valueBits = RANK_BITS + self->fingerprintBits;
+    self->tokenBits = 32 - self->valueBits;
+}
+
+
+/* Gets the rank part of a value. */
+static inline uint64_t valueRank(HyperLogLog* self, uint64_t value)
+{
+    return value >> self->fingerprintBits;
+}
+
+
+/* Gets the largest rank of a register. */
+static inline uint64_t maxRank(HyperLogLog* self)
+{
+    return 64 - self->p + 1;
+}
+
+
 /* ========================== Dense representation ========================= */
 /*
- * Register values never exceed 63, so they are stored using 6 bits each. The
+ * Register values are stored using 6 bits each, or 12 with fingerprints. The
  * registers are laid out one after another, highest bit first. Four registers
- * take up three bytes:
+ * of 6 bits take up three bytes:
  *
  *          b0        b1        b2
  *     +---------+---------+---------+
@@ -85,38 +129,39 @@ typedef struct {
  *
  * The register is preceded by offset = (6*m) % 8 bits and followed by
  * shift = 16 - 6 - offset bits. Shifting the window right by shift bits and
- * masking the lowest 6 bits gives the value.
+ * masking the lowest 6 bits gives the value. Registers of 12 bits start at bit
+ * 0 or 4 of a byte, so the window is large enough for them as well.
  *
  * Setting a register
  * ------------------
  *
- * Clear the 6 bits in the window, OR in the new value at the same position
- * and write both bytes back.
+ * Clear the bits of the register in the window, OR in the new value at the
+ * same position and write both bytes back.
  *
- * The last register ends in the last byte, so the window extends one byte
+ * The last register ends in the last byte, so the window can extend one byte
  * past the registers. The array has a byte of padding for this.
  */
 
 
-/* Get register m. */
-static inline uint64_t getDenseRegister(uint64_t m, uint8_t* regs)
+/* Get register m of an array with registers of the given number of bits. */
+static inline uint64_t getDenseRegister(uint64_t m, unsigned bits, const uint8_t* regs)
 {
-    uint64_t bytePos = 6*m/8;
-    unsigned shift = 10 - (6*m) % 8;
+    uint64_t bytePos = bits*m/8;
+    unsigned shift = 16 - bits - (bits*m) % 8;
     unsigned window = (unsigned)regs[bytePos] << 8 | regs[bytePos + 1];
 
-    return (window >> shift) & 63;
+    return (window >> shift) & ((1u << bits) - 1);
 }
 
 
-/* Set register m to n. */
-static inline void setDenseRegister(uint64_t m, uint8_t n, uint8_t* regs)
+/* Set register m to value. */
+static inline void setDenseRegister(uint64_t m, uint64_t value, unsigned bits, uint8_t* regs)
 {
-    uint64_t bytePos = 6*m/8;
-    unsigned shift = 10 - (6*m) % 8;
+    uint64_t bytePos = bits*m/8;
+    unsigned shift = 16 - bits - (bits*m) % 8;
     unsigned window = (unsigned)regs[bytePos] << 8 | regs[bytePos + 1];
 
-    window = (window & ~(63u << shift)) | (unsigned)n << shift;
+    window = (window & ~(((1u << bits) - 1) << shift)) | (unsigned)value << shift;
     regs[bytePos] = (uint8_t)(window >> 8);
     regs[bytePos + 1] = (uint8_t)window;
 }
@@ -126,27 +171,31 @@ static inline void setDenseRegister(uint64_t m, uint8_t n, uint8_t* regs)
 /*
  * A HyperLogLog that has seen few elements stores a hash token for each one
  * instead of its registers. A token is a 32 bit integer that keeps the first
- * 26 bits of the hash and the position of the first set bit (fsb) after them:
+ * bits of the hash as its index, and the value (see above) that the remaining
+ * bits have:
  *
- *     +--------------------------------+
- *     | index (bits 31..6) | fsb (5..0)|
- *     +--------------------------------+
+ *                          +-------------------------+----------+
+ *     no fingerprints:     | index (26)              | rank (6) |
+ *                          +-------------------+-----+----+-----+-----------+
+ *     with fingerprints:   | index (20)        | rank (6) | fingerprint (6) |
+ *                          +-------------------+----------+-----------------+
  *
- * This is the information a HyperLogLog with p = 26 would keep. It has two
- * uses. First, two elements rarely have the same 26 bit index, so counting
- * tokens gives a far better estimate than 2^p registers can. Second, the
- * registers for any p <= 26 can be derived from the tokens. The register
- * index is the first p of the 26 bits:
+ * This is the information a HyperLogLog with p = 26 (or 20) would keep. It has
+ * two uses. First, two elements rarely have the same token, so counting tokens
+ * gives a far better estimate than 2^p registers can. Second, the registers
+ * for any p <= 26 (or 20) can be derived from the tokens. The register index is
+ * the first p of the index bits:
  *
- *     26 bit index:  | register index (p bits) | rest (26 - p bits) |
+ *     token index:  | register index (p bits) | rest |
  *
- * and the register value is the position of the first set bit in the rest, or
- * 26 - p + fsb if the rest is all zeros. See tokenRegister().
+ * and the rank is the position of the first set bit in the rest, or the number
+ * of bits in the rest plus the token's rank if the rest is all zeros. See
+ * tokenRegister().
  *
- * Tokens are stored in a dynamic array sorted by index, with one token per
- * index. If two tokens share an index the one with the highest fsb is kept.
- * The tokens that share a register are adjacent, and the first one has the
- * most leading zeros in the rest, so it alone determines the register value.
+ * Tokens are stored in a sorted dynamic array. Without fingerprints there is
+ * one token per index, the one with the highest rank. With fingerprints the
+ * index is too short to tell elements apart, so all different tokens are kept.
+ * The tokens that share a register are adjacent in both cases.
  *
  * To avoid an O(n) insertion into the sorted array every time add() is
  * called, a temporary buffer collects new entries. When the buffer is full
@@ -161,35 +210,33 @@ static inline void setDenseRegister(uint64_t m, uint8_t n, uint8_t* regs)
  */
 
 
-/* Compares two packed sparse entries. Sorts ascending by index, then
- * descending by fsb so that the highest value comes first for duplicates. */
-int compareEntries(const void* a, const void* b) {
+/* Gets the part of a token that must be unique in the token array. */
+static inline uint32_t tokenKey(HyperLogLog* self, SparseEntry token)
+{
+    return self->fingerprintBits ? token : token >> RANK_BITS;
+}
+
+
+/* Compares two tokens. */
+static int compareEntries(const void* a, const void* b)
+{
     SparseEntry A = *(const SparseEntry*)a;
     SparseEntry B = *(const SparseEntry*)b;
-    uint32_t idxA = SPARSE_INDEX(A);
-    uint32_t idxB = SPARSE_INDEX(B);
 
-    if (idxA != idxB) return (idxA < idxB) ? -1 : 1;
-
-    /* Same index: descending by fsb so highest value comes first */
-    uint8_t fsbA = SPARSE_FSB(A);
-    uint8_t fsbB = SPARSE_FSB(B);
-    if (fsbA > fsbB) return -1;
-    if (fsbA < fsbB) return 1;
-    return 0;
+    return (A > B) - (A < B);
 }
 
 
-/* Gets the number of bytes needed to store size registers of 6 bits each,
- * plus one byte of padding. size is a power of 2 and at least 4. Dividing
- * first keeps the result from overflowing for the largest sizes. */
-static inline uint64_t denseSize(uint64_t size)
+/* Gets the number of bytes needed for the dense registers, plus one byte of
+ * padding. The size is a power of 2 and at least 4. Dividing first keeps the
+ * result from overflowing for the largest sizes. */
+static inline uint64_t denseSize(HyperLogLog* self)
 {
-    return (size/4)*3 + 1;
+    return (self->size/4)*(self->valueBits/2) + 1;
 }
 
 
-/* Merges a sorted array of count tokens with unique indexes into the sorted
+/* Merges a sorted array of count tokens with unique keys into the sorted
  * token array, in a single backwards pass. The tokens must not be part of the
  * token array itself. Returns 0 on success, -1 on allocation failure (sets
  * MemoryError). */
@@ -199,7 +246,7 @@ static int mergeTokens(HyperLogLog* self, const SparseEntry* tokens, uint64_t co
 
     if (needed > self->sparseCapacity) {
         uint64_t newCap = self->sparseCapacity ? self->sparseCapacity : 32;
-        uint64_t limit = denseSize(self->size)/sizeof(SparseEntry);
+        uint64_t limit = denseSize(self)/sizeof(SparseEntry);
 
         while (newCap < needed) newCap *= 2;
 
@@ -227,15 +274,15 @@ static int mergeTokens(HyperLogLog* self, const SparseEntry* tokens, uint64_t co
     uint64_t w = needed;            /* write cursor */
 
     while (i > 0 && j > 0) {
-        uint32_t oldIdx = SPARSE_INDEX(array[i - 1]);
-        uint32_t newIdx = SPARSE_INDEX(tokens[j - 1]);
+        uint32_t oldKey = tokenKey(self, array[i - 1]);
+        uint32_t newKey = tokenKey(self, tokens[j - 1]);
 
-        if (oldIdx > newIdx) {
+        if (oldKey > newKey) {
             array[--w] = array[--i];
-        } else if (oldIdx < newIdx) {
+        } else if (oldKey < newKey) {
             array[--w] = tokens[--j];
         } else {
-            /* The indexes are equal, so the larger token has the larger fsb */
+            /* The keys are equal, so the larger token has the higher rank */
             --i; --j;
             array[--w] = array[i] > tokens[j] ? array[i] : tokens[j];
         }
@@ -256,17 +303,21 @@ static int mergeTokens(HyperLogLog* self, const SparseEntry* tokens, uint64_t co
 
 /* Gets the register index and value that a token stands for. */
 static inline void tokenRegister(HyperLogLog* self, SparseEntry token,
-    uint64_t* index, uint8_t* fsb)
+    uint64_t* index, uint64_t* value)
 {
-    unsigned restBits = TOKEN_BITS - self->p;
-    uint64_t rest = SPARSE_INDEX(token) & ((1UL << restBits) - 1);
+    unsigned restBits = self->tokenBits - self->p;
+    uint64_t tokenIndex = token >> self->valueBits;
+    uint64_t rest = tokenIndex & ((1UL << restBits) - 1);
 
-    *index = SPARSE_INDEX(token) >> restBits;
+    *index = tokenIndex >> restBits;
+    *value = token & ((1UL << self->valueBits) - 1);
 
     if (rest != 0) {
-        *fsb = (uint8_t)(clz(rest) - (64 - restBits) + 1);
+        uint64_t rank = clz(rest) - (64 - restBits) + 1;
+        *value = rank << self->fingerprintBits |
+            (*value & ((1UL << self->fingerprintBits) - 1));
     } else {
-        *fsb = (uint8_t)(restBits + SPARSE_FSB(token));
+        *value += (uint64_t)restBits << self->fingerprintBits;
     }
 }
 
@@ -275,25 +326,31 @@ static inline void tokenRegister(HyperLogLog* self, SparseEntry token,
  * position in the token array and must start at 0. Returns false when there
  * are no more registers. The buffer must be empty. */
 static inline bool nextSparseRegister(HyperLogLog* self, uint64_t* pos,
-    uint64_t* index, uint8_t* fsb)
+    uint64_t* index, uint64_t* value)
 {
-    unsigned restBits = TOKEN_BITS - self->p;
+    unsigned indexShift = 32 - self->p;
 
     if (*pos >= self->sparseCount) return false;
 
-    tokenRegister(self, self->sparseRegisters[*pos], index, fsb);
+    tokenRegister(self, self->sparseRegisters[*pos], index, value);
 
-    /* The first token of a register has its value, so skip the others */
-    do {
-        ++*pos;
-    } while (*pos < self->sparseCount &&
-             SPARSE_INDEX(self->sparseRegisters[*pos]) >> restBits == *index);
+    while (++*pos < self->sparseCount &&
+           self->sparseRegisters[*pos] >> indexShift == *index) {
+        /* The first token has the highest rank, because it has the most leading
+         * zeros. But others can have the same rank and a higher fingerprint. */
+        if (self->fingerprintBits) {
+            uint64_t otherIndex, other;
+
+            tokenRegister(self, self->sparseRegisters[*pos], &otherIndex, &other);
+            if (other > *value) *value = other;
+        }
+    }
 
     return true;
 }
 
 
-/* Counts the registers that hold each value. The buffer must be empty. */
+/* Counts the registers that hold each rank. The buffer must be empty. */
 static void getHistogram(HyperLogLog* self, uint64_t* histogram)
 {
     if (!self->isSparse) {
@@ -302,14 +359,14 @@ static void getHistogram(HyperLogLog* self, uint64_t* histogram)
     }
 
     uint64_t pos = 0, index;
-    uint8_t fsb;
+    uint64_t value;
 
     memset(histogram, 0, 65 * sizeof(uint64_t));
     histogram[0] = self->size;
 
-    while (nextSparseRegister(self, &pos, &index, &fsb)) {
+    while (nextSparseRegister(self, &pos, &index, &value)) {
         histogram[0]--;
-        histogram[fsb]++;
+        histogram[valueRank(self, value)]++;
     }
 }
 
@@ -323,7 +380,8 @@ static void getHistogram(HyperLogLog* self, uint64_t* histogram)
  * stands for 1/P new elements on average, and we add 1/P to the estimate.
  *
  * It has a standard error of about 0.83/sqrt(m) for m registers, against
- * 1.04/sqrt(m) for an estimate from the final registers. In return it depends
+ * 1.04/sqrt(m) for an estimate from the final registers. With fingerprints
+ * registers change more often, which lowers it to 0.71/sqrt(m). In return it depends
  * on the order in which elements are added, and two estimates can't be merged.
  * There are two cases in which it starts from another estimate:
  *
@@ -334,46 +392,85 @@ static void getHistogram(HyperLogLog* self, uint64_t* histogram)
  */
 
 
-/* Gets the probability that the value for a random hash is greater than fsb. */
-static inline double changeProbability(uint64_t fsb, uint64_t p)
-{
-    if (fsb > 64 - p) return 0.0; /* The largest value */
+/* The value of an element depends on its hash through a uniform number u from 0
+ * to 1: a lower u gives a higher value. So each value stands for an interval
+ * [start, start + width) of u, and registers without elements for u >= 1.
+ *
+ * The rank k stands for [2^-k, 2^-(k - 1)), and the largest one for the rest.
+ * Fingerprints divide this into 2^fingerprintBits parts. */
 
-    return 1.0/(double)(1ULL << fsb);
+
+/* Gets the start of the interval for a value, which is the probability that a
+ * random hash has a larger one. */
+static inline double valueStart(HyperLogLog* self, uint64_t value)
+{
+    uint64_t rank = valueRank(self, value);
+
+    if (rank == 0) return 1.0;
+
+    bool isMax = rank == maxRank(self);
+    double scale = 1.0/(double)(1ULL << (rank - isMax));
+    double start = isMax ? 0.0 : scale;
+
+    if (self->fingerprintBits) {
+        uint64_t parts = 1UL << self->fingerprintBits;
+        start += scale*(double)(parts - 1 - (value & (parts - 1)))/(double)parts;
+    }
+
+    return start;
 }
 
 
-/* Sums changeProbability() over all dense registers. Dividing this by the
- * number of registers gives the probability that a new element changes a
- * register. Adds the smallest terms first to limit rounding errors. */
+/* Gets the width of the interval for a value with the given rank above 0. */
+static inline double valueWidth(HyperLogLog* self, uint64_t rank)
+{
+    return ldexp(1.0, -(int)(rank - (rank == maxRank(self))) - self->fingerprintBits);
+}
+
+
+/* Sums valueStart() over all dense registers. Dividing this by the number of
+ * registers gives the probability that a new element changes a register. */
 static double getChangeSum(HyperLogLog* self)
 {
     double sum = 0.0;
 
-    for (int fsb = 64 - self->p; fsb >= 0; fsb--) {
-        sum += (double)self->histogram[fsb]*changeProbability(fsb, self->p);
+    if (self->fingerprintBits) {
+        for (uint64_t i = 0; i < self->size; i++) {
+            sum += valueStart(self, getDenseRegister(i, self->valueBits, self->registers));
+        }
+
+        return sum;
+    }
+
+    /* Add the smallest terms first to limit rounding errors */
+    for (int rank = 64 - self->p; rank >= 0; rank--) {
+        sum += (double)self->histogram[rank]*valueStart(self, rank);
     }
 
     return sum;
 }
 
 
-/* Raises a dense register to newFsb if it holds a smaller value. Returns true
+/* Raises a dense register to newValue if it holds a smaller value. Returns true
  * if the register changed, in which case the caller must update changeSum and
- * the martingale estimate. */
-static inline bool updateDenseRegister(HyperLogLog* self, uint64_t index, uint8_t newFsb)
+ * the martingale estimate.
+ *
+ * bits is the number of bits per register. This is self->valueBits, but loops
+ * pass it as a constant because that is faster. */
+static inline bool updateDenseRegister(HyperLogLog* self, uint64_t index,
+    uint64_t newValue, unsigned bits)
 {
-    uint64_t fsb = getDenseRegister(index, self->registers);
+    uint64_t value = getDenseRegister(index, bits, self->registers);
 
-    if (newFsb <= fsb) return false;
+    if (newValue <= value) return false;
 
-    setDenseRegister(index, newFsb, self->registers);
-    self->histogram[newFsb] += 1; /* Increment the new count */
+    setDenseRegister(index, newValue, bits, self->registers);
+    self->histogram[newValue >> (bits - RANK_BITS)] += 1; /* Increment the new count */
     self->isCached = 0;
 
-    /* The register held fsb, so the histogram counts it there */
-    assert(self->histogram[fsb] > 0);
-    self->histogram[fsb] -= 1;
+    /* The histogram counts the register at its old rank */
+    assert(self->histogram[value >> (bits - RANK_BITS)] > 0);
+    self->histogram[value >> (bits - RANK_BITS)] -= 1;
 
     return true;
 }
@@ -381,17 +478,17 @@ static inline bool updateDenseRegister(HyperLogLog* self, uint64_t index, uint8_
 
 /* Adds an element with the given register index and value to a dense
  * HyperLogLog. */
-static inline void addDense(HyperLogLog* self, uint64_t index, uint8_t newFsb)
+static inline void addDense(HyperLogLog* self, uint64_t index, uint64_t newValue,
+    unsigned bits)
 {
-    uint64_t fsb = getDenseRegister(index, self->registers);
+    uint64_t value = getDenseRegister(index, bits, self->registers);
 
-    if (!updateDenseRegister(self, index, newFsb)) return;
+    if (!updateDenseRegister(self, index, newValue, bits)) return;
 
     self->martingale += (double)self->size/self->changeSum;
-    self->changeSum -= changeProbability(fsb, self->p) -
-        changeProbability(newFsb, self->p);
+    self->changeSum -= valueStart(self, value) - valueStart(self, newValue);
 
-    /* Terms can be as small as 2^-62. A sum of 1 or more represents them well
+    /* Terms can be as small as 2^-68. A sum of 1 or more represents them well
      * enough, but once it is smaller the terms lost to rounding could matter.
      * Few elements change a register by then, so this is rarely reached. */
     if (self->changeSum < 1.0) self->changeSum = getChangeSum(self);
@@ -417,14 +514,16 @@ static double estimateFromRegisters(HyperLogLog* self)
 }
 
 
-/* Estimates the cardinality from the number of tokens, which is the number of
- * 26 bit indexes that occur (linear counting). This corrects for elements that
- * share an index. */
-static double estimateFromTokens(uint64_t count)
+/* Estimates the cardinality from the number of tokens (linear counting). This
+ * corrects for elements that share a token key. */
+static double estimateFromTokens(HyperLogLog* self, uint64_t count)
 {
-    double indexes = (double)(1UL << TOKEN_BITS);
+    /* Two elements have the same 26 index and fingerprint bits with probability
+     * 2^-26. With fingerprints the ranks must be the same too, which has
+     * probability 1/4 + 1/16 + ... = 1/3. */
+    double keys = (double)(1UL << 26)*(self->fingerprintBits ? 3.0 : 1.0);
 
-    return -indexes*log1p(-(double)count/indexes);
+    return -keys*log1p(-(double)count/keys);
 }
 
 
@@ -432,7 +531,7 @@ static double estimateFromTokens(uint64_t count)
  * be empty. */
 static double estimateSize(HyperLogLog* self)
 {
-    return self->isSparse ? estimateFromTokens(self->sparseCount) : estimateFromRegisters(self);
+    return self->isSparse ? estimateFromTokens(self, self->sparseCount) : estimateFromRegisters(self);
 }
 
 
@@ -450,9 +549,9 @@ static inline uint64_t roundEstimate(double estimate)
  * must be empty. Returns 0 on success, -1 on allocation failure (sets
  * MemoryError). */
 static int transformToDense(HyperLogLog* self) {
-    uint64_t bytes = denseSize(self->size);
+    uint64_t bytes = denseSize(self);
     uint64_t pos = 0, index;
-    uint8_t fsb;
+    uint64_t value;
     uint8_t* registers = (uint8_t*)calloc(bytes, sizeof(uint8_t));
 
     if (registers == NULL) {
@@ -464,12 +563,12 @@ static int transformToDense(HyperLogLog* self) {
 
     getHistogram(self, self->histogram);
 
-    while (nextSparseRegister(self, &pos, &index, &fsb)) {
-        setDenseRegister(index, fsb, registers);
+    while (nextSparseRegister(self, &pos, &index, &value)) {
+        setDenseRegister(index, value, self->valueBits, registers);
     }
 
     self->registers = registers;
-    self->martingale = estimateFromTokens(self->sparseCount);
+    self->martingale = estimateFromTokens(self, self->sparseCount);
     self->changeSum = getChangeSum(self);
 
     free(self->sparseRegisters);
@@ -492,7 +591,7 @@ static int transformToDense(HyperLogLog* self) {
  * on failure (sets an exception). */
 static inline int limitTokens(HyperLogLog* self)
 {
-    if (self->sparseCount * sizeof(SparseEntry) >= denseSize(self->size)) {
+    if (self->sparseCount * sizeof(SparseEntry) >= denseSize(self)) {
         return transformToDense(self);
     }
 
@@ -523,14 +622,12 @@ static int flushBuffer(HyperLogLog* self)
     SparseEntry* buffer = self->sparseBuffer;
     uint64_t count = 1;
 
-    /* Sort by index ascending, fsb descending for same index */
     qsort(buffer, self->bufferSize, sizeof(SparseEntry), compareEntries);
 
-    /* Keep only the first entry per index (highest fsb) */
+    /* Keep only the last token per key, which is the largest */
     for (uint64_t i = 1; i < self->bufferSize; i++) {
-        if (SPARSE_INDEX(buffer[i]) != SPARSE_INDEX(buffer[count - 1])) {
-            buffer[count++] = buffer[i];
-        }
+        if (tokenKey(self, buffer[i]) != tokenKey(self, buffer[count - 1])) count++;
+        buffer[count - 1] = buffer[i];
     }
 
     self->bufferSize = count;
@@ -545,10 +642,9 @@ static int flushBuffer(HyperLogLog* self)
 
 /* Gets the register value at the specified index using binary search. The
  * buffer must be empty. */
-static inline uint64_t
-getSparseRegister(HyperLogLog* self, uint64_t index)
+static uint64_t getSparseRegister(HyperLogLog* self, uint64_t index)
 {
-    unsigned restBits = TOKEN_BITS - self->p;
+    unsigned indexShift = 32 - self->p;
     uint64_t lo = 0;
     uint64_t hi = self->sparseCount;
 
@@ -556,19 +652,17 @@ getSparseRegister(HyperLogLog* self, uint64_t index)
     while (lo < hi) {
         uint64_t mid = lo + (hi - lo) / 2;
 
-        if (SPARSE_INDEX(self->sparseRegisters[mid]) < index << restBits) {
+        if (self->sparseRegisters[mid] >> indexShift < index) {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
 
-    if (lo < self->sparseCount) {
-        uint64_t tokenIndex;
-        uint8_t fsb;
+    uint64_t tokenIndex, value;
 
-        tokenRegister(self, self->sparseRegisters[lo], &tokenIndex, &fsb);
-        if (tokenIndex == index) return fsb;
+    if (nextSparseRegister(self, &lo, &tokenIndex, &value) && tokenIndex == index) {
+        return value;
     }
 
     return 0;
@@ -578,7 +672,7 @@ getSparseRegister(HyperLogLog* self, uint64_t index)
 /* ====================== HyperLogLog object methods ======================= */
 
 
-/* Get the register value for a hash: the position of the first set bit in
+/* Get the rank for a hash: the position of the first set bit in
  * the 64 - p bits that follow the index bits, counting from 1.
  *
  * When all of those bits are zero the value is 64 - p + 1, the largest a
@@ -589,6 +683,14 @@ static inline uint64_t hashRank(uint64_t hash, uint64_t p)
 {
     uint64_t rest = (hash << p) | (1ULL << (p - 1));
     return (uint64_t)clz(rest) + 1;
+}
+
+
+/* Get the value for a hash of which the first bits are used as the index. */
+static inline uint64_t hashValue(HyperLogLog* self, uint64_t hash, uint64_t indexBits)
+{
+    return hashRank(hash, indexBits) << self->fingerprintBits |
+        (hash & ((1UL << self->fingerprintBits) - 1));
 }
 
 
@@ -603,22 +705,26 @@ static inline int addHash(HyperLogLog* self, uint64_t hash)
     }
 
     if (self->isSparse) {
-        self->sparseBuffer[self->bufferSize++] = SPARSE_ENTRY(
-            hash >> (64 - TOKEN_BITS), hashRank(hash, TOKEN_BITS));
+        self->sparseBuffer[self->bufferSize++] = (SparseEntry)(
+            hash >> (64 - self->tokenBits) << self->valueBits |
+            hashValue(self, hash, self->tokenBits));
         self->isCached = 0;
+    } else if (self->fingerprintBits) {
+        addDense(self, hash >> (64 - self->p), hashValue(self, hash, self->p),
+            RANK_BITS + FINGERPRINT_BITS);
     } else {
-        addDense(self, hash >> (64 - self->p), (uint8_t)hashRank(hash, self->p));
+        addDense(self, hash >> (64 - self->p), hashRank(hash, self->p), RANK_BITS);
     }
 
     return 0;
 }
 
 
-/* Gets the register value by index */
+/* Gets the register value by index, without the fingerprint. */
 static PyObject* HyperLogLog_get_register(HyperLogLog* self, PyObject* args)
 {
     unsigned long index;
-    uint64_t fsb;
+    uint64_t value;
 
     if (!PyArg_ParseTuple(args, "k", &index)) return NULL;
     if (!isValidIndex(index, self->size)) return NULL;
@@ -626,17 +732,26 @@ static PyObject* HyperLogLog_get_register(HyperLogLog* self, PyObject* args)
     if (flushBuffer(self) < 0) return NULL;
 
     if (self->isSparse) {
-        fsb = getSparseRegister(self, index);
+        value = getSparseRegister(self, index);
     } else {
-        fsb = getDenseRegister(index, self->registers);
+        value = getDenseRegister(index, self->valueBits, self->registers);
     }
 
-    return Py_BuildValue("k", fsb);
+    return Py_BuildValue("k", valueRank(self, value));
+}
+
+
+/* Reads the ranks of all dense registers, which have the given number of bits. */
+static inline void readRanks(HyperLogLog* self, uint8_t* ranks, unsigned bits)
+{
+    for (uint64_t i = 0; i < self->size; i++) {
+        ranks[i] = (uint8_t)(getDenseRegister(i, bits, self->registers) >> (bits - RANK_BITS));
+    }
 }
 
 
 /* Returns all register values as a bytes object of length 2^p.
- * Each byte is one register value (0-63). */
+ * Each byte is one register value (0-63), without the fingerprint. */
 static PyObject* HyperLogLog_registers(HyperLogLog* self)
 {
     if (flushBuffer(self) < 0) return NULL;
@@ -649,18 +764,19 @@ static PyObject* HyperLogLog_registers(HyperLogLog* self)
 
     if (self->isSparse) {
         uint64_t pos = 0, index;
-        uint8_t fsb;
+        uint64_t value;
 
         /* Initialize all registers to zero, then fill in the others */
         memset(buf, 0, size);
 
-        while (nextSparseRegister(self, &pos, &index, &fsb)) {
-            buf[index] = fsb;
+        while (nextSparseRegister(self, &pos, &index, &value)) {
+            buf[index] = (uint8_t)valueRank(self, value);
         }
     } else {
-        /* Unpack 6-bit dense registers */
-        for (uint64_t i = 0; i < size; i++) {
-            buf[i] = (uint8_t)getDenseRegister(i, self->registers);
+        if (self->fingerprintBits) {
+            readRanks(self, buf, RANK_BITS + FINGERPRINT_BITS);
+        } else {
+            readRanks(self, buf, RANK_BITS);
         }
     }
 
@@ -674,7 +790,7 @@ static PyObject* HyperLogLog__get_meta(HyperLogLog* self, PyObject* args)
     char version[8];
     sprintf(version, "%u.%u.%u", PY_MAJOR_VERSION, PY_MINOR_VERSION, PY_MICRO_VERSION);
 
-    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:k,s:i,s:i,s:k,s:k,s:s,s:s}",
+    return Py_BuildValue("{s:k,s:k,s:k,s:k,s:k,s:i,s:i,s:i,s:k,s:k,s:s,s:s}",
         "added", self->added,
         "list_size", self->sparseCount,
         "sparse_capacity", self->sparseCapacity,
@@ -682,6 +798,7 @@ static PyObject* HyperLogLog__get_meta(HyperLogLog* self, PyObject* args)
         "cache", self->cache,
         "is_cached", self->isCached,
         "is_sparse", self->isSparse,
+        "fingerprints", self->fingerprintBits > 0,
         "max_list_size", self->maxListSize,
         "max_buffer_size", self->maxBufferSize,
         "py_version", version,
@@ -978,16 +1095,17 @@ static int convertSeed(PyObject* arg, void* seed)
 
 static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
 {
-    static char* kwlist[] = {"p", "seed", "sparse", "max_sparse_list_size", "max_sparse_buffer_size", NULL};
+    static char* kwlist[] = {"p", "seed", "sparse", "max_sparse_list_size", "max_sparse_buffer_size", "fingerprints", NULL};
     uint64_t maxListSize = 0;
     uint64_t maxBufferSize = 0;
     uint64_t seed = 314; /* Chosen arbitrarily */
     int p = 12;
     int sparse = 1;
+    int fingerprints = 0;
     HyperLogLog new;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|iO&ikk", kwlist, &p, convertSeed, &seed, &sparse,
-        &maxListSize, &maxBufferSize)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|iO&ikkp", kwlist, &p, convertSeed, &seed, &sparse,
+        &maxListSize, &maxBufferSize, &fingerprints)) {
         return -1;
     }
 
@@ -1000,6 +1118,7 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
     /* __init__() can be called again on an initialized object. Set up a copy so
      * that the object stays as it was if this fails. */
     new = *self;
+    setLayout(&new, fingerprints);
     new.p = (unsigned short)p;
     new.seed = seed;
     new.isSparse = 0;
@@ -1026,7 +1145,7 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
     new.martingale = 0.0;
     new.changeSum = (double)new.size;
 
-    if (sparse && p <= TOKEN_BITS) {
+    if (sparse && p <= new.tokenBits) {
         new.isSparse = 1;
 
         if (maxListSize == 0) {
@@ -1059,7 +1178,7 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
             return -1;
         }
     } else {
-        uint64_t bytes = denseSize(new.size);
+        uint64_t bytes = denseSize(&new);
         new.registers = (uint8_t*)calloc(bytes, sizeof(uint8_t));
 
         if (new.registers == NULL) {
@@ -1100,7 +1219,27 @@ static int checkCompatible(HyperLogLog* self, HyperLogLog* other)
         return -1;
     }
 
+    if (other->fingerprintBits != self->fingerprintBits) {
+        PyErr_SetString(PyExc_ValueError, "Only one HyperLogLog has fingerprints");
+        return -1;
+    }
+
     return 0;
+}
+
+
+/* Merges the registers of another dense HyperLogLog. See updateDenseRegister()
+ * for the arguments and return value. */
+static inline bool mergeDense(HyperLogLog* self, HyperLogLog* other, unsigned bits)
+{
+    bool changed = false;
+
+    for (uint64_t index = 0; index < self->size; index++) {
+        changed |= updateDenseRegister(self, index,
+            getDenseRegister(index, bits, other->registers), bits);
+    }
+
+    return changed;
 }
 
 
@@ -1135,18 +1274,17 @@ static PyObject* HyperLogLog_merge(HyperLogLog* self, PyObject* args)
         if (self->isSparse && transformToDense(self) < 0) return NULL;
 
         uint64_t pos = 0, index;
-        uint8_t fsb;
+        uint64_t value;
         bool changed = false;
 
         if (otherHLL->isSparse) {
-            while (nextSparseRegister(otherHLL, &pos, &index, &fsb)) {
-                changed |= updateDenseRegister(self, index, fsb);
+            while (nextSparseRegister(otherHLL, &pos, &index, &value)) {
+                changed |= updateDenseRegister(self, index, value, self->valueBits);
             }
         } else {
-            for (index = 0; index < self->size; index++) {
-                changed |= updateDenseRegister(self, index,
-                    (uint8_t)getDenseRegister(index, otherHLL->registers));
-            }
+            changed = self->fingerprintBits ?
+                mergeDense(self, otherHLL, RANK_BITS + FINGERPRINT_BITS) :
+                mergeDense(self, otherHLL, RANK_BITS);
         }
 
         if (changed) {
@@ -1164,23 +1302,23 @@ static double intersectRegisters(HyperLogLog* a, HyperLogLog* b);
 /* Estimates the intersection cardinality of two sparse HyperLogLogs. Uses
  * |A| + |B| - |A or B|, where every term is estimated from a number of tokens
  * and so nearly exact. This also corrects for different elements of A and B
- * that share an index. The buffers must be empty. */
+ * that share a token key. The buffers must be empty. */
 static double intersectTokens(HyperLogLog* a, HyperLogLog* b)
 {
     uint64_t i = 0, j = 0, common = 0;
 
     while (i < a->sparseCount && j < b->sparseCount) {
-        uint32_t idxA = SPARSE_INDEX(a->sparseRegisters[i]);
-        uint32_t idxB = SPARSE_INDEX(b->sparseRegisters[j]);
+        uint32_t keyA = tokenKey(a, a->sparseRegisters[i]);
+        uint32_t keyB = tokenKey(b, b->sparseRegisters[j]);
 
-        common += idxA == idxB;
-        i += idxA <= idxB;
-        j += idxB <= idxA;
+        common += keyA == keyB;
+        i += keyA <= keyB;
+        j += keyB <= keyA;
     }
 
-    double estimate = estimateFromTokens(a->sparseCount) +
-        estimateFromTokens(b->sparseCount) -
-        estimateFromTokens(a->sparseCount + b->sparseCount - common);
+    double estimate = estimateFromTokens(a, a->sparseCount) +
+        estimateFromTokens(b, b->sparseCount) -
+        estimateFromTokens(a, a->sparseCount + b->sparseCount - common);
 
     return estimate > 0.0 ? estimate : 0.0;
 }
@@ -1226,12 +1364,13 @@ static PyObject* HyperLogLog_new(PyTypeObject* type, PyObject*args, PyObject* kw
  *     0      version of the state format (STATE_VERSION)
  *     1      added field
  *     2      isSparse field
- *     3      bytes object with the tokens if sparse, otherwise the registers
- *     4      martingale estimate as a float, 0 if sparse
+ *     3      if the tokens or registers have fingerprints
+ *     4      bytes object with the tokens if sparse, otherwise the registers
+ *     5      martingale estimate as a float, 0 if sparse
  *
  * Tokens are stored as 32 bit little-endian integers in increasing order.
- * Registers are stored in the 6 bit encoding described above, without the
- * padding byte. Versions before 4.0 used a list, see setLegacyState().
+ * Registers are stored in the 6 or 12 bit encoding described above, without
+ * the padding byte. Versions before 4.0 used a list, see setLegacyState().
  */
 #define STATE_VERSION 2
 
@@ -1253,13 +1392,15 @@ static PyObject* HyperLogLog_reduce(HyperLogLog* self)
         }
     } else {
         data = PyBytes_FromStringAndSize((char*)self->registers,
-            denseSize(self->size) - 1);
+            denseSize(self) - 1);
         if (data == NULL) return NULL;
     }
 
-    return Py_BuildValue("(O(iKi)(iKiNd))", Py_TYPE(self),
+    return Py_BuildValue("(O(iKiiii)(iKiiNd))", Py_TYPE(self),
         (int)self->p, (unsigned long long)self->seed, (int)self->isSparse,
-        STATE_VERSION, (unsigned long long)self->added, (int)self->isSparse, data,
+        0, 0, self->fingerprintBits > 0, /* 0 for the default buffer sizes */
+        STATE_VERSION, (unsigned long long)self->added, (int)self->isSparse,
+        self->fingerprintBits > 0, data,
         self->isSparse ? 0.0 : self->martingale);
 }
 
@@ -1319,7 +1460,7 @@ static void replaceContents(HyperLogLog* self, SparseEntry* tokens, uint64_t cou
  * -1 on failure (sets an exception). */
 static int setState(HyperLogLog* self, PyObject* state)
 {
-    uint64_t version, added, isSparse;
+    uint64_t version, added, isSparse, fingerprints;
     double martingale;
     PyObject* data;
 
@@ -1336,7 +1477,7 @@ static int setState(HyperLogLog* self, PyObject* state)
         return -1;
     }
 
-    if (PyTuple_GET_SIZE(state) != 5) {
+    if (PyTuple_GET_SIZE(state) != 6) {
         PyErr_SetString(PyExc_ValueError, "state has the wrong length");
         return -1;
     }
@@ -1344,14 +1485,16 @@ static int setState(HyperLogLog* self, PyObject* state)
     if (getStateValue(PyTuple_GET_ITEM(state, 1), &added) < 0) return -1;
     if (getStateValue(PyTuple_GET_ITEM(state, 2), &isSparse) < 0) return -1;
 
-    data = PyTuple_GET_ITEM(state, 3);
+    if (getStateValue(PyTuple_GET_ITEM(state, 3), &fingerprints) < 0) return -1;
+
+    data = PyTuple_GET_ITEM(state, 4);
 
     if (!PyBytes_Check(data)) {
         PyErr_SetString(PyExc_TypeError, "state data must be bytes");
         return -1;
     }
 
-    martingale = PyFloat_AsDouble(PyTuple_GET_ITEM(state, 4));
+    martingale = PyFloat_AsDouble(PyTuple_GET_ITEM(state, 5));
     if (martingale == -1.0 && PyErr_Occurred()) return -1;
 
     if (!(martingale >= 0.0)) { /* Also true for NaN */
@@ -1360,7 +1503,8 @@ static int setState(HyperLogLog* self, PyObject* state)
     }
 
     /* The storage was allocated by the constructor */
-    if ((isSparse != 0) != (self->isSparse != 0)) {
+    if ((isSparse != 0) != (self->isSparse != 0) ||
+        (fingerprints != 0) != (self->fingerprintBits != 0)) {
         PyErr_SetString(PyExc_ValueError,
             "state representation does not match the constructor arguments");
         return -1;
@@ -1389,8 +1533,10 @@ static int setState(HyperLogLog* self, PyObject* state)
             tokens[i] = (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 |
                 (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
 
-            if (SPARSE_FSB(tokens[i]) == 0 || SPARSE_FSB(tokens[i]) > TOKEN_MAX_FSB ||
-                (i > 0 && SPARSE_INDEX(tokens[i]) <= SPARSE_INDEX(tokens[i - 1]))) {
+            uint64_t rank = valueRank(self, tokens[i]) & ((1UL << RANK_BITS) - 1);
+
+            if (rank == 0 || rank > 64UL - self->tokenBits + 1 ||
+                (i > 0 && tokenKey(self, tokens[i]) <= tokenKey(self, tokens[i - 1]))) {
                 PyErr_SetString(PyExc_ValueError, "state has an invalid token");
                 free(tokens);
                 return -1;
@@ -1403,10 +1549,9 @@ static int setState(HyperLogLog* self, PyObject* state)
     }
 
     uint64_t histogram[65] = {0};
-    uint64_t maxFsb = 64 - self->p + 1; /* Largest valid register value */
     uint8_t* registers;
 
-    if (length != denseSize(self->size) - 1) {
+    if (length != denseSize(self) - 1) {
         PyErr_SetString(PyExc_ValueError, "state data has the wrong length");
         return -1;
     }
@@ -1422,15 +1567,17 @@ static int setState(HyperLogLog* self, PyObject* state)
     registers[length] = 0; /* Padding */
 
     for (uint64_t i = 0; i < self->size; i++) {
-        uint64_t fsb = getDenseRegister(i, registers);
+        uint64_t value = getDenseRegister(i, self->valueBits, registers);
+        uint64_t rank = valueRank(self, value);
 
-        if (fsb > maxFsb) {
+        /* A register without elements has no fingerprint */
+        if (rank > maxRank(self) || (rank == 0 && value != 0)) {
             PyErr_SetString(PyExc_ValueError, "state has an invalid register value");
             free(registers);
             return -1;
         }
 
-        histogram[fsb]++;
+        histogram[rank]++;
     }
 
     replaceContents(self, NULL, 0, registers, histogram, added);
@@ -1457,8 +1604,12 @@ static int setLegacyState(HyperLogLog* self, PyObject* state)
 {
     uint64_t isSparse, added, count;
     uint64_t histogram[65] = {0};
-    uint64_t maxFsb = 64 - self->p + 1; /* Largest valid register value */
     uint8_t* registers;
+
+    if (self->fingerprintBits) {
+        PyErr_SetString(PyExc_ValueError, "state has no fingerprints");
+        return -1;
+    }
 
     if (PyList_GET_SIZE(state) < 72) {
         PyErr_SetString(PyExc_ValueError, "state is too short");
@@ -1482,13 +1633,13 @@ static int setLegacyState(HyperLogLog* self, PyObject* state)
     }
 
     /* Register indexes were cut down to 26 bits */
-    if (isSparse && count > 0 && self->p > TOKEN_BITS) {
+    if (isSparse && count > 0 && self->p > self->tokenBits) {
         PyErr_Format(PyExc_ValueError,
-            "sparse state is not supported for p > %d", TOKEN_BITS);
+            "sparse state is not supported for p > %d", (int)self->tokenBits);
         return -1;
     }
 
-    registers = (uint8_t*)calloc(denseSize(self->size), sizeof(uint8_t));
+    registers = (uint8_t*)calloc(denseSize(self), sizeof(uint8_t));
 
     if (registers == NULL) {
         PyErr_NoMemory();
@@ -1516,13 +1667,13 @@ static int setLegacyState(HyperLogLog* self, PyObject* state)
         if (getStateValue(item, &fsb) < 0) goto error;
 
         /* Sparse registers are sorted by index and not zero */
-        if (fsb > maxFsb || index < next || index >= self->size ||
+        if (fsb > maxRank(self) || index < next || index >= self->size ||
             (isSparse && fsb == 0)) {
             PyErr_SetString(PyExc_ValueError, "state has an invalid register");
             goto error;
         }
 
-        setDenseRegister(index, (uint8_t)fsb, registers);
+        setDenseRegister(index, fsb, self->valueBits, registers);
         histogram[0]--;
         histogram[fsb]++;
         next = index + 1;
@@ -1799,98 +1950,123 @@ static inline double tau(double x) {
 /*
  * The registers of two sketches A and B are modelled as in Ertl (2017),
  * section 4. The elements only in A, only in B and in both reach a register at
- * Poisson rates a, b and x. A register pair (i, j) then has the probability
+ * Poisson rates a, b and x. A pair of register values (i, j) then has the
+ * probability
  *
  *     i > j:  P(i; a) P(j; b + x)
  *     i < j:  P(i; a + x) P(j; b)
- *     i = j:  see logEqualProbability()
+ *     i = j:  either a common element had this value, or none did but an
+ *             element only in A and another only in B did. No element had a
+ *             larger value.
  *
- * where P(k; r) is the probability of value k at rate r. So the likelihood only
- * depends on how often each value occurs in each of these cases.
+ * where P(i; r) is the probability of value i at rate r. With the interval
+ * [s, s + w) that a value stands for (see valueStart())
+ *
+ *     P(i; r) = exp(-r s) (1 - exp(-r w))
+ *
+ * and P(0; r) = exp(-r). When a + x and b + x are fixed, the probability of the
+ * lower register of a pair doesn't depend on x. What is left depends on s only
+ * through exp(-r s), and w only depends on the rank. So the sum of s and the
+ * number of registers per rank are all we need. This also holds with
+ * fingerprints, where there are many more values.
  */
 typedef struct {
-    uint64_t higher[2][66]; /* values of A (0) and B (1) where it is the higher one */
-    uint64_t lower[2][66];  /* values of A (0) and B (1) where it is the lower one */
-    uint64_t equal[66];     /* values where both are equal */
+    double higherStart[2]; /* sum of s over registers of A (0) and B (1) that */
+    uint64_t higher[2][65]; /* are the higher one of a pair, and their ranks */
+    double equalStart; /* the same for pairs of equal registers */
+    uint64_t equal[65];
 } JointHistogram;
 
 
-/* Counts the register pairs. The buffers must be empty. */
+/* Reads the registers of a sketch in order of their index. */
+typedef struct {
+    HyperLogLog* hll;
+    uint64_t pos; /* These are only used if sparse: the position in the tokens */
+    uint64_t index; /* and the next register that isn't zero */
+    uint64_t value;
+    bool hasNext;
+} RegisterReader;
+
+
+static void startReader(RegisterReader* reader, HyperLogLog* hll)
+{
+    reader->hll = hll;
+    reader->pos = 0;
+    reader->hasNext = hll->isSparse &&
+        nextSparseRegister(hll, &reader->pos, &reader->index, &reader->value);
+}
+
+
+/* Gets the value of register i. Must be called with i = 0, 1, 2, ... */
+static inline uint64_t readRegister(RegisterReader* reader, uint64_t i)
+{
+    HyperLogLog* hll = reader->hll;
+
+    if (!hll->isSparse) return getDenseRegister(i, hll->valueBits, hll->registers);
+    if (!reader->hasNext || reader->index != i) return 0;
+
+    uint64_t value = reader->value;
+    reader->hasNext = nextSparseRegister(hll, &reader->pos, &reader->index, &reader->value);
+
+    return value;
+}
+
+
+/* Summarizes the register pairs. The buffers must be empty. */
 static void buildJointHistogram(HyperLogLog* a, HyperLogLog* b, JointHistogram* joint)
 {
+    RegisterReader readerA, readerB;
+
     memset(joint, 0, sizeof(*joint));
+    startReader(&readerA, a);
+    startReader(&readerB, b);
 
     for (uint64_t i = 0; i < a->size; i++) {
-        uint64_t va = a->isSparse ? getSparseRegister(a, i) : getDenseRegister(i, a->registers);
-        uint64_t vb = b->isSparse ? getSparseRegister(b, i) : getDenseRegister(i, b->registers);
+        uint64_t va = readRegister(&readerA, i);
+        uint64_t vb = readRegister(&readerB, i);
 
         if (va == vb) {
-            joint->equal[va]++;
-        } else if (va > vb) {
-            joint->higher[0][va]++;
-            joint->lower[1][vb]++;
+            joint->equal[valueRank(a, va)]++;
+            joint->equalStart += valueStart(a, va);
         } else {
-            joint->lower[0][va]++;
-            joint->higher[1][vb]++;
+            int side = va < vb;
+            uint64_t value = side ? vb : va;
+
+            joint->higher[side][valueRank(a, value)]++;
+            joint->higherStart[side] += valueStart(a, value);
         }
     }
 }
 
 
-/* Log probability that a register has value k, where 0 <= k <= q + 1, if
- * elements reach it at the given rate. */
-static double logProbability(unsigned k, unsigned q, double rate)
-{
-    if (k == 0) return -rate;
-
-    double t = ldexp(rate, -(int)(k <= q ? k : q));
-    double logHit = log(-expm1(-t)); /* An element with this value was added */
-
-    return k <= q ? logHit - t : logHit;
-}
-
-
-/* Log probability that the registers of both sketches have value k. */
-static double logEqualProbability(unsigned k, unsigned q, double a, double b, double x)
-{
-    if (k == 0) return -(a + b + x);
-
-    double s = ldexp(1.0, -(int)(k <= q ? k : q));
-    /* Either a common element had this value, or none did but an element of
-     * each sketch's own did */
-    double hit = exp(-x*s)*(expm1(-a*s)*expm1(-b*s)) - expm1(-x*s);
-
-    return k <= q ? log(hit) - (a + b + x)*s : log(hit);
-}
-
-
 /* Log likelihood that x common elements reach each register, given the rates
- * of all elements of A and B. Every sum treats A and B alike, so that swapping
- * them gives exactly the same result. This needs -ffp-contract=off (see
- * setup.py), as fused operations round differently. */
-static double jointLogLikelihood(const JointHistogram* joint, unsigned q,
-    double rateA, double rateB, double x)
+ * of all elements of A and B and up to a constant. Every sum treats A and B
+ * alike, so that swapping them gives exactly the same result. This needs
+ * -ffp-contract=off (see setup.py), as fused operations round differently. */
+static double jointLogLikelihood(const JointHistogram* joint, const double* widths,
+    unsigned ranks, double rateA, double rateB, double x)
 {
-    double rates[2] = {rateA, rateB};
-    double sum = 0.0;
+    double a = rateA - x;
+    double b = rateB - x;
+    double sum = -(a*joint->higherStart[0] + b*joint->higherStart[1]) -
+        (rateA + rateB - x)*joint->equalStart;
 
-    for (unsigned k = 0; k <= q + 1; k++) {
-        double side[2] = {0.0, 0.0};
+    for (unsigned k = 1; k <= ranks; k++) {
+        double w = widths[k];
+        double higherA = 0.0, higherB = 0.0;
 
-        for (int i = 0; i < 2; i++) {
-            if (joint->higher[i][k] > 0) {
-                side[i] += (double)joint->higher[i][k]*logProbability(k, q, rates[i] - x);
-            }
-            if (joint->lower[i][k] > 0) {
-                side[i] += (double)joint->lower[i][k]*logProbability(k, q, rates[i]);
-            }
+        if (joint->higher[0][k] > 0) {
+            higherA = (double)joint->higher[0][k]*log(-expm1(-a*w));
+        }
+        if (joint->higher[1][k] > 0) {
+            higherB = (double)joint->higher[1][k]*log(-expm1(-b*w));
         }
 
-        sum += side[0] + side[1];
+        sum += higherA + higherB;
 
         if (joint->equal[k] > 0) {
-            sum += (double)joint->equal[k]*
-                logEqualProbability(k, q, rateA - x, rateB - x, x);
+            sum += (double)joint->equal[k]*log(
+                exp(-x*w)*(expm1(-a*w)*expm1(-b*w)) - expm1(-x*w));
         }
     }
 
@@ -1908,7 +2084,8 @@ static double intersectRegisters(HyperLogLog* a, HyperLogLog* b)
     const double golden = 0.6180339887498949;
     const double maxSize = 18446744073709551616.0; /* Saturated registers give infinity */
     JointHistogram joint;
-    unsigned q = 64 - a->p;
+    unsigned ranks = (unsigned)maxRank(a);
+    double widths[65];
     double m = (double)a->size;
     double rateA = fmin(estimateSize(a), maxSize)/m;
     double rateB = fmin(estimateSize(b), maxSize)/m;
@@ -1918,6 +2095,8 @@ static double intersectRegisters(HyperLogLog* a, HyperLogLog* b)
 
     buildJointHistogram(a, b, &joint);
 
+    for (unsigned k = 1; k <= ranks; k++) widths[k] = valueWidth(a, k);
+
     /* Search over log(x), first on a coarse grid. The rates of the elements in
      * only one of the sketches must stay above zero. */
     double max = log(smaller*(1.0 - 1e-9));
@@ -1926,7 +2105,7 @@ static double intersectRegisters(HyperLogLog* a, HyperLogLog* b)
     int bestStep = 0;
 
     for (int i = 0; i <= STEPS; i++) {
-        double value = jointLogLikelihood(&joint, q, rateA, rateB, exp(max - i*step));
+        double value = jointLogLikelihood(&joint, widths, ranks, rateA, rateB, exp(max - i*step));
 
         if (value > best) {
             best = value;
@@ -1941,8 +2120,8 @@ static double intersectRegisters(HyperLogLog* a, HyperLogLog* b)
     double high = bestStep > 0 ? max - (bestStep - 1)*step : max;
     double x1 = high - golden*(high - low);
     double x2 = low + golden*(high - low);
-    double f1 = jointLogLikelihood(&joint, q, rateA, rateB, exp(x1));
-    double f2 = jointLogLikelihood(&joint, q, rateA, rateB, exp(x2));
+    double f1 = jointLogLikelihood(&joint, widths, ranks, rateA, rateB, exp(x1));
+    double f2 = jointLogLikelihood(&joint, widths, ranks, rateA, rateB, exp(x2));
 
     while (high - low > 1e-4) {
         if (f1 > f2) {
@@ -1950,13 +2129,13 @@ static double intersectRegisters(HyperLogLog* a, HyperLogLog* b)
             x2 = x1;
             f2 = f1;
             x1 = high - golden*(high - low);
-            f1 = jointLogLikelihood(&joint, q, rateA, rateB, exp(x1));
+            f1 = jointLogLikelihood(&joint, widths, ranks, rateA, rateB, exp(x1));
         } else {
             low = x1;
             x1 = x2;
             f1 = f2;
             x2 = low + golden*(high - low);
-            f2 = jointLogLikelihood(&joint, q, rateA, rateB, exp(x2));
+            f2 = jointLogLikelihood(&joint, widths, ranks, rateA, rateB, exp(x2));
         }
     }
 
