@@ -66,6 +66,12 @@ Changelog
   elements is about 0.01%, down from 1.1%.
 * `intersection_cardinality()` is nearly exact when both HyperLogLogs are
   sparse, even if they have few elements in common.
+* `intersection_cardinality()` is more accurate for dense HyperLogLogs. It now
+  maximizes the joint likelihood of the registers. Before, it used a closed form
+  that was described as this method but only slightly better than
+  inclusion-exclusion. For two sets of the same size with 1% of their union in
+  common, the typical error is about half of what it was. A query takes
+  longer, about 60 us instead of 12 us for `p=12`.
 * Added `cardinality(method='martingale')`, an estimate with about 20% less
   error than the default for HyperLogLogs that are not merged.
 * Added `add_many(iterable)` for adding every element of an iterable in one
@@ -293,10 +299,9 @@ of their respective registers:
 Intersection cardinality
 ------------------------
 
-The intersection cardinality of two `HyperLogLog` objects can be estimated
-using Ertl's Joint Maximum Likelihood Estimation (JMLE) method [2]. This
-estimation degrades in accuracy when the Jaccard, J=|A∩B|/|A∪B|, is less
-than .05 and severely degrades when J < .01.
+The intersection cardinality of two `HyperLogLog` objects can be estimated.
+This finds the intersection size for which the registers of both are most
+likely (joint maximum likelihood estimation [2]).
 
 Note that both objects must have the same `p` value:
 ```
@@ -308,13 +313,16 @@ Note that both objects must have the same `p` value:
 >>> for i in range(50000, 100000):
 ...     A.add(str(i))
 >>> A.intersection_cardinality(B)
-49545
+49668
 ```
 
 If both are in sparse representation the estimate is nearly exact, see below.
-Otherwise it has an error that depends mostly on the size of the HyperLogLogs
-rather than the size of the intersection, so small intersections of large
-HyperLogLogs can't be estimated well.
+Otherwise the error of a small intersection depends on the sizes of A and B
+rather than the size of the intersection. It is roughly
+`0.5 * sqrt(|A| * |B| / 2^p)`, about 800 elements for two HyperLogLogs of
+100,000 elements with `p=12`. Smaller intersections can't be told apart from an
+empty one. The error grows to about 2 times that for larger intersections, and
+is much smaller if a small set is contained in a large one.
 
 Register representation
 -----------------------

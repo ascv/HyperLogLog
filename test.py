@@ -1,3 +1,4 @@
+import math
 import os
 import pickle
 import random
@@ -1113,12 +1114,84 @@ class TestSparseIntersection(unittest.TestCase):
         self.assertEqual(
             (a.registers(), b.registers(), a.cardinality(), b.cardinality()), before)
 
-    def test_mixed_representations_use_the_registers(self):
+    def test_mixed_representations(self):
+        # The registers are the same as if both were dense, only the size of
+        # the sparse sketch is known better
         both_dense = self.pair(12, 700, 700, 350, (False, False))
         expected = both_dense[0].intersection_cardinality(both_dense[1])
         for sparse in ((True, False), (False, True)):
             a, b = self.pair(12, 700, 700, 350, sparse)
-            self.assertEqual(a.intersection_cardinality(b), expected)
+            self.assertAlmostEqual(a.intersection_cardinality(b), expected, delta=10)
+
+    def test_sparse_contained_in_dense_is_nearly_exact(self):
+        for seed in range(20):
+            a, b = self.pair(12, 700, 100000, 700, (True, False), seed)
+            self.assertAlmostEqual(a.intersection_cardinality(b), 700, delta=2)
+            self.assertAlmostEqual(b.intersection_cardinality(a), 700, delta=2)
+
+
+class TestJointLikelihood(unittest.TestCase):
+
+    def typical_miss(self, p, n, m, overlap, trials=100):
+        total = 0
+        for seed in range(trials):
+            a = HyperLogLog(p=p, seed=seed, sparse=False)
+            b = HyperLogLog(p=p, seed=seed, sparse=False)
+            a.add_range(0, n)
+            b.add_range(n - overlap, m)
+            total += (a.intersection_cardinality(b) - overlap)**2
+        return math.sqrt(total/trials)
+
+    def from_registers(self, p, values):
+        """A dense sketch with the given register values."""
+        hll = HyperLogLog(p=p, sparse=False)
+        bits = ''.join(format(value, '06b') for value in values)
+        data = int(bits, 2) << (-len(bits) % 8)
+        state = list(hll.__reduce__()[2])
+        state[3] = data.to_bytes((len(bits) + 7)//8, 'big')
+        hll.__setstate__(tuple(state))
+        self.assertEqual(list(hll.registers()), list(values))
+        return hll
+
+    def test_error(self):
+        # The limits lie between the errors of this estimator and those of the
+        # closed form used before
+        for p, n, m, overlap, limit in ((12, 100000, 100000, 0, 900),
+                                        (12, 100000, 100000, 2000, 1300),
+                                        (12, 100000, 100000, 20000, 1500),
+                                        (12, 4000, 200000, 2000, 330),
+                                        (10, 50000, 50000, 1000, 1200)):
+            with self.subTest(p=p, n=n, m=m, overlap=overlap):
+                self.assertLess(self.typical_miss(p, n, m, overlap), limit)
+
+    def test_unusual_registers(self):
+        rnd = random.Random(1)
+        for _ in range(3000):
+            p = rnd.randint(2, 6)
+            size, top = 2**p, 65 - p
+            sketches = []
+            for _ in range(2):
+                low = rnd.choice((0, 0, rnd.randint(0, top), top))
+                high = rnd.choice((low, top, min(top, low + 3)))
+                sketches.append(self.from_registers(
+                    p, [rnd.randint(low, high) for _ in range(size)]))
+            a, b = sketches
+            result = a.intersection_cardinality(b)
+            self.assertEqual(result, b.intersection_cardinality(a))
+            smaller = min(a.cardinality(), b.cardinality())
+            self.assertLessEqual(result, smaller + 1 + smaller//10**9)
+
+    def test_saturated_registers(self):
+        full = self.from_registers(4, [61]*16)
+        self.assertEqual(full.intersection_cardinality(full), 2**64 - 1)
+        empty = HyperLogLog(p=4, sparse=False)
+        self.assertEqual(full.intersection_cardinality(empty), 0)
+
+    def test_with_itself_equals_cardinality(self):
+        for p in (2, 4, 12, 14):
+            hll = HyperLogLog(p=p, sparse=False)
+            hll.add_range(0, 100000)
+            self.assertAlmostEqual(hll.intersection_cardinality(hll), hll.cardinality(), delta=1)
 
 
 class TestMartingale(unittest.TestCase):
