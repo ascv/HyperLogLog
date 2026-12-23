@@ -71,7 +71,10 @@ Changelog
   that was described as this method but only slightly better than
   inclusion-exclusion. For two sets of the same size with 1% of their union in
   common, the typical error is about half of what it was. A query takes
-  longer, about 60 us instead of 12 us for `p=12`.
+  longer, about 50 us instead of 12 us for `p=12`.
+* Added `HyperLogLog(fingerprints=True)`, which stores 6 more bits per register to
+  estimate small intersections better. If two sets of the same size have 1% of
+  their union in common, the typical error is about 40% of that without them.
 * Added `cardinality(method='martingale')`, an estimate with about 20% less
   error than the default for HyperLogLogs that are not merged.
 * Added `add_many(iterable)` for adding every element of an iterable in one
@@ -265,7 +268,8 @@ seed to this hash function can be set in the `HyperLogLog` constructor:
 ```
 
 A seed is an integer from 0 to 2^64 - 1. HyperLogLogs can only be merged or
-intersected if they have the same seed and the same number of registers.
+intersected if they have the same seed and the same number of registers, and if
+both or neither have fingerprints (see below).
 
 The hash function can also be called directly:
 ```
@@ -325,6 +329,39 @@ rather than the size of the intersection. It is roughly
 empty one. The error grows to about 2 times that for larger intersections, and
 is much smaller if a small set is contained in a large one.
 
+Fingerprints
+------------
+
+Small intersections can be estimated much better with `fingerprints=True`:
+```
+>>> A = HyperLogLog(p=12, fingerprints=True)
+>>> B = HyperLogLog(p=12, fingerprints=True)
+>>> A.add_range(0, 100000)
+>>> B.add_range(98000, 100000)
+>>> A.intersection_cardinality(B) # 2000 in common
+1920
+```
+
+Each register then also stores 6 more bits of the hash that set it, as in
+HyperMinHash [7]. If a register is equal in both HyperLogLogs, these bits tell
+whether that is likely due to a common element or a coincidence. This doubles the
+memory of the registers, so compare it with using twice as many registers. These
+are typical errors for a union of 400,000 elements, as a percentage of the
+intersection:
+
+| Jaccard index, size ratio | `p=12` (3 KB) | `p=13` (6 KB) | `p=12`, fingerprints (6 KB) |
+|---|---|---|---|
+| 10%, 1:1 | 6.2% | 4.6% | 4.6% |
+| 1%, 1:1 | 44% | 31% | 17% |
+| 0.1%, 1:1 | 253% | 185% | 73% |
+| 1%, 1:50 | 15% | 9.7% | 11% |
+| 0.1%, 1:50 | 107% | 79% | 52% |
+| Cardinality | 1.5% | 1.0% | 1.5% |
+
+So fingerprints are for small intersections, and more registers are better for
+everything else. `cardinality()`, `registers()` and `get_register()` return the
+same as without fingerprints for a dense `HyperLogLog`.
+
 Register representation
 -----------------------
 
@@ -345,6 +382,12 @@ bits. This happens after `3 * 2^p / 16` elements, for example 768 elements for
 about `1.04 / sqrt(2^p)`.
 
 Sparse representation is only used when `p` is 26 or less.
+
+With fingerprints a token stores the first 20 bits of the hash, the position of
+the first set bit after them and the 6 bits of the fingerprint. It is still 4
+bytes, but the dense registers are twice as large, so the switch happens after
+twice as many elements: 1536 for `p=12`. Sparse representation is then only used
+when `p` is 20 or less.
 
 Sparse representation can be disabled using the `sparse` flag:
 ```
@@ -374,7 +417,7 @@ a register:
 ```
 
 Its error is about `0.83 / sqrt(2^p)` instead of `1.04 / sqrt(2^p)`. For `p=12`
-that is 1.3% instead of 1.6%. The difference to the default is that the estimate
+that is 1.3% instead of 1.6%, and 1.1% with fingerprints. The difference to the default is that the estimate
 also depends on the order in which elements were added:
 
 * Two HyperLogLogs with the same elements can give different estimates.
@@ -413,3 +456,6 @@ References
 
 [6] D. Ting, "Streamed Approximate Counting of Distinct Elements: Beating
     Optimal Batch Methods," KDD 2014.
+
+[7] Y. W. Yu, G. M. Weber, "HyperMinHash: MinHash in LogLog Space,"
+    arXiv:1710.08436 [cs], 2017.

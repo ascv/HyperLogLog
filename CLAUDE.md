@@ -47,6 +47,7 @@ The library uses a hybrid sparse/dense approach:
 
 1. **Sparse mode** (default, `p` <= 26): Stores a sorted array of 32-bit hash tokens (26 hash bits + position of the first set bit after them), from which the registers are derived. Estimates are nearly exact.
 2. **Dense mode**: Stores all registers using 6 bits each. Automatic switch when the tokens would take more memory than the dense registers.
+   With `fingerprints=True` registers have 12 bits and tokens 20 hash bits, a 6 bit position and a 6 bit fingerprint (sparse for `p` <= 20). See `setLayout()`.
 3. **Temporary buffer**: Defers register updates in sparse mode for performance. Configurable via `max_sparse_buffer_size`.
 
 ### Key API
@@ -59,13 +60,14 @@ hll.add('data')          # Add item (returns None)
 hll.add_many(['a', 'b']) # Add every item of an iterable
 hll.cardinality()        # Get estimate (returns int)
 hll.cardinality(method='martingale')  # Less error if not merged, but depends on insertion order
+hll.intersection_cardinality(other_hll)  # Better for small overlaps with fingerprints=True
 hll.merge(other_hll)     # Merge another HyperLogLog (must have same p)
 hll.hash('data')         # Get Murmur64A hash value
 hll.get_register(i)      # Get register value (0-63)
 hll.size()               # Number of registers
 ```
 
-Constructor parameters: `p`, `seed`, `sparse`, `max_sparse_list_size`, `max_sparse_buffer_size`
+Constructor parameters: `p`, `seed`, `sparse`, `max_sparse_list_size`, `max_sparse_buffer_size`, `fingerprints`
 
 ### Algorithm Reference
 
