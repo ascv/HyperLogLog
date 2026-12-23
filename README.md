@@ -76,7 +76,9 @@ Changelog
   estimate small intersections better. If two sets of the same size have 1% of
   their union in common, the typical error is about 40% of that without them.
 * Added `cardinality(method='martingale')`, an estimate with about 20% less
-  error than the default for HyperLogLogs that are not merged.
+  error than the default for HyperLogLogs that are not merged. It is also
+  available for `intersection_cardinality()`, where it helps if the intersection
+  is large.
 * Added `add_many(iterable)` for adding every element of an iterable in one
   call. This is about twice as fast as calling `add()` in a loop on a list.
 * `add()` and `hash()` now also accept `bytearray`, `memoryview` and other
@@ -424,6 +426,20 @@ also depends on the order in which elements were added:
 * When a merge with a dense `HyperLogLog` changes any registers, the running
   estimate is replaced by the default estimate. Elements added after that
   benefit from the martingale estimator again.
+
+Intersections can use it for the sizes of the two HyperLogLogs:
+```
+>>> A = HyperLogLog(p=12)
+>>> B = HyperLogLog(p=12)
+>>> A.add_range(0, 100000)
+>>> B.add_range(10000, 100000)
+>>> A.intersection_cardinality(B, method='martingale') # 90000 in common
+91713
+```
+
+This helps if the intersection is a large part of both. If it is 80% of the union,
+the typical error for `p=12` is 1.3% instead of 1.6%, but for 10% or less it makes
+no real difference.
 
 Both methods give the same, nearly exact estimate in sparse representation. The
 running estimate is always maintained, so either method can be used at any time.
