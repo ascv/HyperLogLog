@@ -1364,7 +1364,7 @@ static PyObject* HyperLogLog_new(PyTypeObject* type, PyObject*args, PyObject* kw
  *     0      version of the state format (STATE_VERSION)
  *     1      added field
  *     2      isSparse field
- *     3      if the tokens or registers have fingerprints
+ *     3      number of fingerprint bits in the tokens or registers, 0 if unused
  *     4      bytes object with the tokens if sparse, otherwise the registers
  *     5      martingale estimate as a float, 0 if sparse
  *
@@ -1398,9 +1398,9 @@ static PyObject* HyperLogLog_reduce(HyperLogLog* self)
 
     return Py_BuildValue("(O(iKiiii)(iKiiNd))", Py_TYPE(self),
         (int)self->p, (unsigned long long)self->seed, (int)self->isSparse,
-        0, 0, self->fingerprintBits > 0, /* 0 for the default buffer sizes */
+        0, 0, (int)self->fingerprintBits, /* 0 for the default buffer sizes */
         STATE_VERSION, (unsigned long long)self->added, (int)self->isSparse,
-        self->fingerprintBits > 0, data,
+        (int)self->fingerprintBits, data,
         self->isSparse ? 0.0 : self->martingale);
 }
 
@@ -1460,7 +1460,7 @@ static void replaceContents(HyperLogLog* self, SparseEntry* tokens, uint64_t cou
  * -1 on failure (sets an exception). */
 static int setState(HyperLogLog* self, PyObject* state)
 {
-    uint64_t version, added, isSparse, fingerprints;
+    uint64_t version, added, isSparse, fingerprintBits;
     double martingale;
     PyObject* data;
 
@@ -1485,7 +1485,7 @@ static int setState(HyperLogLog* self, PyObject* state)
     if (getStateValue(PyTuple_GET_ITEM(state, 1), &added) < 0) return -1;
     if (getStateValue(PyTuple_GET_ITEM(state, 2), &isSparse) < 0) return -1;
 
-    if (getStateValue(PyTuple_GET_ITEM(state, 3), &fingerprints) < 0) return -1;
+    if (getStateValue(PyTuple_GET_ITEM(state, 3), &fingerprintBits) < 0) return -1;
 
     data = PyTuple_GET_ITEM(state, 4);
 
@@ -1504,7 +1504,7 @@ static int setState(HyperLogLog* self, PyObject* state)
 
     /* The storage was allocated by the constructor */
     if ((isSparse != 0) != (self->isSparse != 0) ||
-        (fingerprints != 0) != (self->fingerprintBits != 0)) {
+        fingerprintBits != self->fingerprintBits) {
         PyErr_SetString(PyExc_ValueError,
             "state representation does not match the constructor arguments");
         return -1;
