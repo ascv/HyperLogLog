@@ -1228,6 +1228,75 @@ class TestJointLikelihood(unittest.TestCase):
             self.assertAlmostEqual(hll.intersection_cardinality(hll), hll.cardinality(), delta=1)
 
 
+class TestMartingaleIntersection(unittest.TestCase):
+
+    def pair(self, p, n, m, overlap, seed=314, **kwargs):
+        a = HyperLogLog(p=p, seed=seed, **kwargs)
+        b = HyperLogLog(p=p, seed=seed, **kwargs)
+        a.add_range(0, n)
+        b.add_range(n - overlap, m)
+        return a, b
+
+    def test_less_error_for_large_intersections(self):
+        for fingerprints, limit in ((False, 0.9), (True, 0.85)):
+            default = martingale = 0
+            for seed in range(400):
+                a, b = self.pair(10, 20000, 20000, 18000, seed, sparse=False,
+                                 fingerprints=fingerprints)
+                default += (a.intersection_cardinality(b) - 18000)**2
+                result = a.intersection_cardinality(b, method='martingale')
+                self.assertEqual(result, b.intersection_cardinality(a, 'martingale'))
+                martingale += (result - 18000)**2
+            with self.subTest(fingerprints=fingerprints):
+                self.assertLess(math.sqrt(martingale/default), limit)
+
+    def test_with_itself_equals_cardinality(self):
+        hll = HyperLogLog(p=12, sparse=False)
+        hll.add_range(0, 100000)
+        self.assertAlmostEqual(hll.intersection_cardinality(hll, method='martingale'),
+                               hll.cardinality(method='martingale'), delta=1)
+
+    def test_same_as_default_if_sparse(self):
+        a, b = self.pair(12, 700, 700, 70)
+        self.assertEqual(a.intersection_cardinality(b, method='martingale'),
+                         a.intersection_cardinality(b))
+
+    def test_same_as_default_after_merge(self):
+        # A merge resets the martingale estimate to the default one
+        a, b = self.pair(12, 50000, 50000, 30000, sparse=False)
+        c, d = (HyperLogLog(p=12, sparse=False) for _ in range(2))
+        c.merge(a)
+        d.merge(b)
+        self.assertNotEqual(a.intersection_cardinality(b, 'martingale'),
+                            a.intersection_cardinality(b))
+        self.assertEqual(c.intersection_cardinality(d, 'martingale'),
+                         a.intersection_cardinality(b))
+
+    def test_arguments(self):
+        a, b = self.pair(4, 1000, 1000, 500)
+        expected = a.intersection_cardinality(b)
+        self.assertEqual(a.intersection_cardinality(b, 'default'), expected)
+        self.assertEqual(a.intersection_cardinality(other=b, method='default'), expected)
+        for args, kwargs, error in (((), {}, TypeError), ((b, 'x'), {}, ValueError),
+                                    ((b, None), {}, TypeError), ((b, 1), {}, TypeError),
+                                    ((b, 'default', 1), {}, TypeError),
+                                    ((b,), {'methods': 'default'}, TypeError)):
+            with self.subTest(args=args, kwargs=kwargs):
+                with self.assertRaises(error):
+                    a.intersection_cardinality(*args, **kwargs)
+
+    def test_unusual_estimates(self):
+        # The state is only checked for negative numbers and NaN
+        for x in (0.0, 5e-324, 1e-300, 1e300, float('inf')):
+            for y in (0.0, 5e-324, 1000.0, float('inf')):
+                a, b = self.pair(4, 1000, 1000, 500, sparse=False)
+                a.__setstate__(a.__reduce__()[2][:5] + (x,))
+                b.__setstate__(b.__reduce__()[2][:5] + (y,))
+                result = a.intersection_cardinality(b, 'martingale')
+                self.assertEqual(result, b.intersection_cardinality(a, 'martingale'))
+                self.assertLessEqual(result, min(x, y) + 1)
+
+
 class TestFingerprints(unittest.TestCase):
 
     def pair(self, p, n, m, overlap, seed=314, **kwargs):

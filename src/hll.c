@@ -979,8 +979,27 @@ static PyObject* HyperLogLog_add_range(HyperLogLog* self, PyObject* args)
 }
 
 
-/* Reads the method argument of cardinality(). Returns 1 for the martingale
+/* Reads the name of an estimation method. Returns 1 for the martingale
  * estimator, 0 for the default one and -1 on failure (sets an exception). */
+static int parseMethodName(PyObject* name)
+{
+    if (!PyUnicode_Check(name)) {
+        PyErr_Format(PyExc_TypeError, "method must be str, not %.200s",
+            Py_TYPE(name)->tp_name);
+        return -1;
+    }
+
+    if (PyUnicode_CompareWithASCIIString(name, "default") == 0) return 0;
+    if (PyUnicode_CompareWithASCIIString(name, "martingale") == 0) return 1;
+
+    PyErr_Format(PyExc_ValueError,
+        "method must be 'default' or 'martingale', not %R", name);
+    return -1;
+}
+
+
+/* Reads the arguments of cardinality(). Returns the same as
+ * parseMethodName(). */
 static int parseMethod(PyObject* const* args, Py_ssize_t nargs, PyObject* names)
 {
     Py_ssize_t nkw = names == NULL ? 0 : PyTuple_GET_SIZE(names);
@@ -1000,18 +1019,7 @@ static int parseMethod(PyObject* const* args, Py_ssize_t nargs, PyObject* names)
         return -1;
     }
 
-    if (!PyUnicode_Check(args[0])) {
-        PyErr_Format(PyExc_TypeError, "method must be str, not %.200s",
-            Py_TYPE(args[0])->tp_name);
-        return -1;
-    }
-
-    if (PyUnicode_CompareWithASCIIString(args[0], "default") == 0) return 0;
-    if (PyUnicode_CompareWithASCIIString(args[0], "martingale") == 0) return 1;
-
-    PyErr_Format(PyExc_ValueError,
-        "method must be 'default' or 'martingale', not %R", args[0]);
-    return -1;
+    return parseMethodName(args[0]);
 }
 
 
@@ -1297,7 +1305,7 @@ static PyObject* HyperLogLog_merge(HyperLogLog* self, PyObject* args)
 }
 
 
-static double intersectRegisters(HyperLogLog* a, HyperLogLog* b);
+static double intersectRegisters(HyperLogLog* a, HyperLogLog* b, bool useMartingale);
 
 /* Estimates the intersection cardinality of two sparse HyperLogLogs. Uses
  * |A| + |B| - |A or B|, where every term is estimated from a number of tokens
@@ -1325,24 +1333,34 @@ static double intersectTokens(HyperLogLog* a, HyperLogLog* b)
 
 
 /* Estimate the intersection cardinality with another HyperLogLog. Uses the
- * tokens if both are sparse, otherwise the joint likelihood of the registers. */
-static PyObject* HyperLogLog_intersection_cardinality(HyperLogLog* self, PyObject* args)
+ * tokens if both are sparse, otherwise the joint likelihood of the registers.
+ * The method determines how the sizes of the two are estimated. */
+static PyObject* HyperLogLog_intersection_cardinality(HyperLogLog* self,
+    PyObject* args, PyObject* kwds)
 {
+    static char* kwlist[] = {"other", "method", NULL};
     HyperLogLog* other;
+    PyObject* method = NULL;
+    int useMartingale = 0;
 
-    if (!PyArg_ParseTuple(args, "O", &other)) return NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|O:intersection_cardinality",
+        kwlist, &other, &method)) {
+        return NULL;
+    }
 
     if (!PyObject_TypeCheck((PyObject*)other, Py_TYPE(self))) {
         PyErr_SetString(PyExc_TypeError, "Argument must be a HyperLogLog instance");
         return NULL;
     }
 
+    if (method != NULL && (useMartingale = parseMethodName(method)) < 0) return NULL;
+
     if (checkCompatible(self, other) < 0) return NULL;
 
     if (flushBuffer(self) < 0 || flushBuffer(other) < 0) return NULL;
 
     return Py_BuildValue("K", roundEstimate(self->isSparse && other->isSparse ?
-        intersectTokens(self, other) : intersectRegisters(self, other)));
+        intersectTokens(self, other) : intersectRegisters(self, other, useMartingale)));
 }
 
 
@@ -1742,8 +1760,8 @@ static PyMethodDef HyperLogLog_methods[] = {
     {"merge", (PyCFunction)HyperLogLog_merge, METH_VARARGS,
      "Merge another HyperLogLog."
     },
-    {"intersection_cardinality", (PyCFunction)HyperLogLog_intersection_cardinality, METH_VARARGS,
-     "Estimate the intersection cardinality with another HyperLogLog. Nearly exact if both are sparse, otherwise the maximum of the joint likelihood of the registers."
+    {"intersection_cardinality", (PyCFunction)(void(*)(void))HyperLogLog_intersection_cardinality, METH_VARARGS | METH_KEYWORDS,
+     "Estimate the intersection cardinality with another HyperLogLog. Nearly exact if both are sparse, otherwise the maximum of the joint likelihood of the registers. method is 'default' or 'martingale'."
     },
     {"hash", (PyCFunction)HyperLogLog_hash, METH_O,
      "Get a MurmurHash64A hash."
@@ -2077,8 +2095,9 @@ static double jointLogLikelihood(const JointHistogram* joint, const double* widt
 /* Estimates the intersection cardinality from the registers. The sizes of A
  * and B are kept at their own estimates and only the size of the intersection
  * is varied to maximize the joint likelihood. Varying all three has the same
- * error. The buffers must be empty. */
-static double intersectRegisters(HyperLogLog* a, HyperLogLog* b)
+ * error. The martingale estimates of the sizes can be used instead, which helps
+ * if the intersection is large. The buffers must be empty. */
+static double intersectRegisters(HyperLogLog* a, HyperLogLog* b, bool useMartingale)
 {
     enum { STEPS = 24 };
     const double golden = 0.6180339887498949;
@@ -2087,8 +2106,10 @@ static double intersectRegisters(HyperLogLog* a, HyperLogLog* b)
     unsigned ranks = (unsigned)maxRank(a);
     double widths[65];
     double m = (double)a->size;
-    double rateA = fmin(estimateSize(a), maxSize)/m;
-    double rateB = fmin(estimateSize(b), maxSize)/m;
+    double sizeA = useMartingale && !a->isSparse ? a->martingale : estimateSize(a);
+    double sizeB = useMartingale && !b->isSparse ? b->martingale : estimateSize(b);
+    double rateA = fmin(sizeA, maxSize)/m;
+    double rateB = fmin(sizeB, maxSize)/m;
     double smaller = fmin(rateA, rateB);
 
     if (smaller <= 0.0) return 0.0;
