@@ -114,6 +114,7 @@ Changelog
   register array in dense representation.
 * Fixed a crash when pickling runs out of memory, and a crash and memory leaks
   when `__init__()` is called again on an existing `HyperLogLog`.
+* Fixed a crash in `add()` if `__init__()` failed or was never called.
 * Fixed `size()` returning a wrong number when `p` was above 30.
 * Fixed `p=63` allocating a single byte for the registers in dense
   representation.
