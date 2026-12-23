@@ -427,6 +427,14 @@ static double estimateFromTokens(uint64_t count)
 }
 
 
+/* Estimates the cardinality from the current representation. The buffer must
+ * be empty. */
+static double estimateSize(HyperLogLog* self)
+{
+    return self->isSparse ? estimateFromTokens(self->sparseCount) : estimateFromRegisters(self);
+}
+
+
 /* Rounds an estimate to an integer. The estimate is infinite if every register
  * holds the largest value. */
 static inline uint64_t roundEstimate(double estimate)
@@ -890,8 +898,7 @@ static PyObject* HyperLogLog_cardinality(HyperLogLog* self,
     }
 
     if (!self->isCached) {
-        self->cache = roundEstimate(self->isSparse ?
-            estimateFromTokens(self->sparseCount) : estimateFromRegisters(self));
+        self->cache = roundEstimate(estimateSize(self));
         self->isCached = 1;
     }
 
@@ -1135,11 +1142,7 @@ static PyObject* HyperLogLog_merge(HyperLogLog* self, PyObject* args)
 }
 
 
-/* Forward declarations for JMLE helper functions (defined below in helper section) */
-static double mlEstimate(const uint64_t* c, unsigned p, unsigned q, double relerr);
-static void buildJointHistogram(HyperLogLog* a, HyperLogLog* b,
-    uint64_t* c1, uint64_t* c2, uint64_t* cu,
-    uint64_t* ceq, uint64_t* cg1, uint64_t* cg2);
+static double intersectRegisters(HyperLogLog* a, HyperLogLog* b);
 
 /* Estimates the intersection cardinality of two sparse HyperLogLogs. Uses
  * |A| + |B| - |A or B|, where every term is estimated from a number of tokens
@@ -1167,16 +1170,10 @@ static double intersectTokens(HyperLogLog* a, HyperLogLog* b)
 
 
 /* Estimate the intersection cardinality with another HyperLogLog. Uses the
- * tokens if both are sparse, otherwise Ertl's Joint Maximum Likelihood
- * Estimation (JMLE) method. */
+ * tokens if both are sparse, otherwise the joint likelihood of the registers. */
 static PyObject* HyperLogLog_intersection_cardinality(HyperLogLog* self, PyObject* args)
 {
     HyperLogLog* other;
-    unsigned p, q;
-    uint64_t m;
-    double cAX, cBX, cABX, cAXBhalf, cBXAhalf;
-    double cX1, cX2, cardX;
-    uint64_t result;
 
     if (!PyArg_ParseTuple(args, "O", &other)) return NULL;
 
@@ -1187,56 +1184,10 @@ static PyObject* HyperLogLog_intersection_cardinality(HyperLogLog* self, PyObjec
 
     if (checkCompatible(self, other) < 0) return NULL;
 
-    p = self->p;
-    q = 64 - p;
-    m = self->size;
-
     if (flushBuffer(self) < 0 || flushBuffer(other) < 0) return NULL;
 
-    if (self->isSparse && other->isSparse) {
-        return Py_BuildValue("K", roundEstimate(intersectTokens(self, other)));
-    }
-
-    /* Stack-allocate joint histogram arrays */
-    uint64_t c1[66] = {0};  /* Sketch A histogram */
-    uint64_t c2[66] = {0};  /* Sketch B histogram */
-    uint64_t cu[66] = {0};  /* Union (max) histogram */
-    uint64_t ceq[66] = {0}; /* Equal counts by value */
-    uint64_t cg1[66] = {0}; /* Counts where A > B by A's value */
-    uint64_t cg2[66] = {0}; /* Counts where B > A by B's value */
-
-    buildJointHistogram(self, other, c1, c2, cu, ceq, cg1, cg2);
-
-    /* Individual and union MLE estimates */
-    cAX  = mlEstimate(c1, p, q, 1e-2);
-    cBX  = mlEstimate(c2, p, q, 1e-2);
-    cABX = mlEstimate(cu, p, q, 1e-2);
-
-    /* Build half-range histograms for the JMLE refinement.
-     * These combine joint histogram bins at shifted precision (q-1). */
-    uint64_t countsAXBhalf[66] = {0};
-    uint64_t countsBXAhalf[66] = {0};
-    countsAXBhalf[q] = m;
-    countsBXAhalf[q] = m;
-
-    for (unsigned k = 0; k < q; k++) {
-        countsAXBhalf[k] = cg1[k] + ceq[k] + cg2[k + 1];
-        countsAXBhalf[q] -= countsAXBhalf[k];
-
-        countsBXAhalf[k] = cg2[k] + ceq[k] + cg1[k + 1];
-        countsBXAhalf[q] -= countsBXAhalf[k];
-    }
-
-    cAXBhalf = mlEstimate(countsAXBhalf, p, q - 1, 1e-2);
-    cBXAhalf = mlEstimate(countsBXAhalf, p, q - 1, 1e-2);
-
-    /* Combine two independent intersection estimators (Ertl JMLE formula) */
-    cX1 = 1.5 * cBX + 1.5 * cAX - cBXAhalf - cAXBhalf;
-    cX2 = 2.0 * (cBXAhalf + cAXBhalf) - 3.0 * cABX;
-    cardX = 0.5 * (cX1 + cX2);
-
-    result = (cardX > 0.5) ? (uint64_t)round(cardX) : 0;
-    return Py_BuildValue("K", result);
+    return Py_BuildValue("K", roundEstimate(self->isSparse && other->isSparse ?
+        intersectTokens(self, other) : intersectRegisters(self, other)));
 }
 
 
@@ -1623,7 +1574,7 @@ static PyMethodDef HyperLogLog_methods[] = {
      "Merge another HyperLogLog."
     },
     {"intersection_cardinality", (PyCFunction)HyperLogLog_intersection_cardinality, METH_VARARGS,
-     "Estimate the intersection cardinality with another HyperLogLog. Nearly exact if both are sparse, otherwise uses Ertl's JMLE method."
+     "Estimate the intersection cardinality with another HyperLogLog. Nearly exact if both are sparse, otherwise the maximum of the joint likelihood of the registers."
     },
     {"hash", (PyCFunction)HyperLogLog_hash, METH_O,
      "Get a MurmurHash64A hash."
@@ -1825,151 +1776,176 @@ static inline double tau(double x) {
 }
 
 
-/* =================== Intersection cardinality (JMLE) ===================== */
+/* ============= Intersection cardinality (joint likelihood) ============== */
 
 /*
- * Maximum likelihood cardinality estimator for a single HyperLogLog sketch.
- * Uses the iterative secant method from Ertl (2017), Algorithm 5.
+ * The registers of two sketches A and B are modelled as in Ertl (2017),
+ * section 4. The elements only in A, only in B and in both reach a register at
+ * Poisson rates a, b and x. A register pair (i, j) then has the probability
  *
- * Based on the reference implementation in dnbaker/sketch.
+ *     i > j:  P(i; a) P(j; b + x)
+ *     i < j:  P(i; a + x) P(j; b)
+ *     i = j:  see logEqualProbability()
  *
- * c:      register histogram c[0..q+1]
- * p:      precision parameter
- * q:      64 - p (number of non-index bits)
- * relerr: relative error tolerance for convergence (default 1e-2)
- *
- * Returns the MLE cardinality estimate.
+ * where P(k; r) is the probability of value k at rate r. So the likelihood only
+ * depends on how often each value occurs in each of these cases.
  */
-static double mlEstimate(const uint64_t* c, unsigned p, unsigned q, double relerr)
+typedef struct {
+    uint64_t higher[2][66]; /* values of A (0) and B (1) where it is the higher one */
+    uint64_t lower[2][66];  /* values of A (0) and B (1) where it is the lower one */
+    uint64_t equal[66];     /* values where both are equal */
+} JointHistogram;
+
+
+/* Counts the register pairs. The buffers must be empty. */
+static void buildJointHistogram(HyperLogLog* a, HyperLogLog* b, JointHistogram* joint)
 {
-    uint64_t m = 1ULL << p;
-    int kMin, kMax;
-    int kMinPrime, kMaxPrime;
-    double z, gprev, x, a, deltaX;
-    unsigned cPrime;
-    int mPrime;
+    memset(joint, 0, sizeof(*joint));
 
-    if (c[q + 1] == m) return INFINITY;
+    for (uint64_t i = 0; i < a->size; i++) {
+        uint64_t va = a->isSparse ? getSparseRegister(a, i) : getDenseRegister(i, a->registers);
+        uint64_t vb = b->isSparse ? getSparseRegister(b, i) : getDenseRegister(i, b->registers);
 
-    /* Find range of non-zero histogram bins */
-    for (kMin = 0; c[kMin] == 0; kMin++) {}
-    kMinPrime = kMin > 1 ? kMin : 1;
-    for (kMax = (int)q + 1; kMax > 0 && c[kMax] == 0; kMax--) {}
-    kMaxPrime = kMax < (int)q ? kMax : (int)q;
-
-    /* Initial estimate z from normalized harmonic sum */
-    z = 0.0;
-    for (int k = kMaxPrime; k >= kMinPrime; k--) {
-        z = 0.5 * z + (double)c[k];
-    }
-    z = ldexp(z, -kMinPrime);
-
-    cPrime = (unsigned)c[q + 1];
-    if (q > 0) cPrime += (unsigned)c[kMaxPrime];
-
-    a = z + (double)c[0];
-    mPrime = (int)m - (int)c[0];
-    gprev = z + ldexp((double)c[q + 1], -(int)q);
-
-    if (gprev <= 1.5 * a) {
-        x = (double)mPrime / (0.5 * gprev + a);
-    } else {
-        x = ((double)mPrime / gprev) * log1p(gprev / a);
-    }
-
-    gprev = 0.0;
-    deltaX = x;
-    relerr /= sqrt((double)m);
-
-    while (deltaX > x * relerr) {
-        int kappaMinus1;
-        frexp(x, &kappaMinus1);
-
-        int shift = kMaxPrime + 1;
-        if (kappaMinus1 + 2 > shift) shift = kappaMinus1 + 2;
-        double xPrime = ldexp(x, -shift);
-        double xPrime2 = xPrime * xPrime;
-        double h = xPrime - xPrime2 / 3.0
-                   + (xPrime2 * xPrime2) * (1.0/45.0 - xPrime2 / 472.5);
-
-        for (int k = kappaMinus1; k >= kMaxPrime; k--) {
-            double hPrime = 1.0 - h;
-            h = (xPrime + h * hPrime) / (xPrime + hPrime);
-            xPrime += xPrime;
-        }
-
-        double g = (double)cPrime * h;
-        for (int k = kMaxPrime - 1; k >= kMinPrime; k--) {
-            double hPrime = 1.0 - h;
-            h = (xPrime + h * hPrime) / (xPrime + hPrime);
-            xPrime += xPrime;
-            g += (double)c[k] * h;
-        }
-        g += x * a;
-
-        if (gprev < g && g <= (double)mPrime) {
-            deltaX *= (g - (double)mPrime) / (gprev - g);
+        if (va == vb) {
+            joint->equal[va]++;
+        } else if (va > vb) {
+            joint->higher[0][va]++;
+            joint->lower[1][vb]++;
         } else {
-            deltaX = 0;
+            joint->lower[0][va]++;
+            joint->higher[1][vb]++;
         }
-
-        x += deltaX;
-        gprev = g;
     }
-
-    return x * (double)m;
 }
 
 
-/*
- * Build joint register histograms for two HyperLogLog sketches.
- * Classifies each register position by comparing values from both sketches.
- *
- * Both HLLs must have buffers flushed before calling.
- *
- * c1[k]:  count of positions where register_a[i] == k (sketch A histogram)
- * c2[k]:  count of positions where register_b[i] == k (sketch B histogram)
- * cu[k]:  count of positions where max(register_a[i], register_b[i]) == k (union)
- * ceq[k]: count of positions where register_a[i] == register_b[i] == k
- * cg1[k]: count of positions where register_a[i] == k > register_b[i]
- * cg2[k]: count of positions where register_b[i] == k > register_a[i]
- */
-static void buildJointHistogram(
-    HyperLogLog* a, HyperLogLog* b,
-    uint64_t* c1, uint64_t* c2, uint64_t* cu,
-    uint64_t* ceq, uint64_t* cg1, uint64_t* cg2)
+/* Log probability that a register has value k, where 0 <= k <= q + 1, if
+ * elements reach it at the given rate. */
+static double logProbability(unsigned k, unsigned q, double rate)
 {
-    uint64_t m = a->size;
+    if (k == 0) return -rate;
 
-    for (uint64_t i = 0; i < m; i++) {
-        uint64_t va, vb;
+    double t = ldexp(rate, -(int)(k <= q ? k : q));
+    double logHit = log(-expm1(-t)); /* An element with this value was added */
 
-        if (a->isSparse) {
-            va = getSparseRegister(a, i);
-        } else {
-            va = getDenseRegister(i, a->registers);
+    return k <= q ? logHit - t : logHit;
+}
+
+
+/* Log probability that the registers of both sketches have value k. */
+static double logEqualProbability(unsigned k, unsigned q, double a, double b, double x)
+{
+    if (k == 0) return -(a + b + x);
+
+    double s = ldexp(1.0, -(int)(k <= q ? k : q));
+    /* Either a common element had this value, or none did but an element of
+     * each sketch's own did */
+    double hit = exp(-x*s)*(expm1(-a*s)*expm1(-b*s)) - expm1(-x*s);
+
+    return k <= q ? log(hit) - (a + b + x)*s : log(hit);
+}
+
+
+/* Log likelihood that x common elements reach each register, given the rates
+ * of all elements of A and B. Every sum treats A and B alike, so that swapping
+ * them gives exactly the same result. This needs -ffp-contract=off (see
+ * setup.py), as fused operations round differently. */
+static double jointLogLikelihood(const JointHistogram* joint, unsigned q,
+    double rateA, double rateB, double x)
+{
+    double rates[2] = {rateA, rateB};
+    double sum = 0.0;
+
+    for (unsigned k = 0; k <= q + 1; k++) {
+        double side[2] = {0.0, 0.0};
+
+        for (int i = 0; i < 2; i++) {
+            if (joint->higher[i][k] > 0) {
+                side[i] += (double)joint->higher[i][k]*logProbability(k, q, rates[i] - x);
+            }
+            if (joint->lower[i][k] > 0) {
+                side[i] += (double)joint->lower[i][k]*logProbability(k, q, rates[i]);
+            }
         }
 
-        if (b->isSparse) {
-            vb = getSparseRegister(b, i);
-        } else {
-            vb = getDenseRegister(i, b->registers);
-        }
+        sum += side[0] + side[1];
 
-        c1[va]++;
-        c2[vb]++;
-
-        if (va == vb) {
-            cu[va]++;
-            ceq[va]++;
-        } else if (va > vb) {
-            cu[va]++;
-            cg1[va]++;
-        } else {
-            cu[vb]++;
-            cg2[vb]++;
+        if (joint->equal[k] > 0) {
+            sum += (double)joint->equal[k]*
+                logEqualProbability(k, q, rateA - x, rateB - x, x);
         }
     }
+
+    return sum;
+}
+
+
+/* Estimates the intersection cardinality from the registers. The sizes of A
+ * and B are kept at their own estimates and only the size of the intersection
+ * is varied to maximize the joint likelihood. Varying all three has the same
+ * error. The buffers must be empty. */
+static double intersectRegisters(HyperLogLog* a, HyperLogLog* b)
+{
+    enum { STEPS = 24 };
+    const double golden = 0.6180339887498949;
+    const double maxSize = 18446744073709551616.0; /* Saturated registers give infinity */
+    JointHistogram joint;
+    unsigned q = 64 - a->p;
+    double m = (double)a->size;
+    double rateA = fmin(estimateSize(a), maxSize)/m;
+    double rateB = fmin(estimateSize(b), maxSize)/m;
+    double smaller = fmin(rateA, rateB);
+
+    if (smaller <= 0.0) return 0.0;
+
+    buildJointHistogram(a, b, &joint);
+
+    /* Search over log(x), first on a coarse grid. The rates of the elements in
+     * only one of the sketches must stay above zero. */
+    double max = log(smaller*(1.0 - 1e-9));
+    double step = log(1e7)/STEPS;
+    double best = -INFINITY;
+    int bestStep = 0;
+
+    for (int i = 0; i <= STEPS; i++) {
+        double value = jointLogLikelihood(&joint, q, rateA, rateB, exp(max - i*step));
+
+        if (value > best) {
+            best = value;
+            bestStep = i;
+        }
+    }
+
+    if (bestStep == STEPS) return 0.0; /* The likelihood is largest without common elements */
+
+    /* Then by golden section search around the best grid point */
+    double low = max - (bestStep + 1)*step;
+    double high = bestStep > 0 ? max - (bestStep - 1)*step : max;
+    double x1 = high - golden*(high - low);
+    double x2 = low + golden*(high - low);
+    double f1 = jointLogLikelihood(&joint, q, rateA, rateB, exp(x1));
+    double f2 = jointLogLikelihood(&joint, q, rateA, rateB, exp(x2));
+
+    while (high - low > 1e-4) {
+        if (f1 > f2) {
+            high = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = high - golden*(high - low);
+            f1 = jointLogLikelihood(&joint, q, rateA, rateB, exp(x1));
+        } else {
+            low = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = low + golden*(high - low);
+            f2 = jointLogLikelihood(&joint, q, rateA, rateB, exp(x2));
+        }
+    }
+
+    /* The end of the range is only reached if one sketch contains the other */
+    if (bestStep == 0 && best >= fmax(f1, f2)) return smaller*m;
+
+    return exp(0.5*(low + high))*m;
 }
 
 

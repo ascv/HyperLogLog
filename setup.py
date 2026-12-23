@@ -7,7 +7,8 @@ readme = (here / "README.md").read_text()
 module = Extension(
     'HLL',
     sources=['src/hll.c', 'lib/murmur2.c'],
-    include_dirs=['src', 'lib']
+    include_dirs=['src', 'lib'],
+    extra_compile_args=['-ffp-contract=off'],  # same estimates on every platform
 )
 
 setup(
