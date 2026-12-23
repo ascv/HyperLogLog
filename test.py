@@ -250,6 +250,40 @@ class TestReinitialize(unittest.TestCase):
         self.assertEqual(hll.cardinality(), 3)
 
 
+class TestInitialization(unittest.TestCase):
+
+    def test_failed_reinitialization_keeps_the_object(self):
+        for kwargs, error in ((dict(p=99), ValueError),
+                              (dict(p=8, seed=-2**40), OverflowError),
+                              (dict(p=8, max_sparse_buffer_size=2**60), MemoryError),
+                              (dict(p=60), MemoryError)):
+            for sparse in (True, False):
+                hll = HyperLogLog(p=10, seed=5, sparse=sparse)
+                hll.add_range(0, 100)
+                before = hll.__reduce__()
+                with self.subTest(kwargs=kwargs, sparse=sparse):
+                    with self.assertRaises(error):
+                        hll.__init__(**kwargs)
+                    self.assertEqual(hll.__reduce__(), before)
+                    hll.add_range(100, 100)
+                    self.assertAlmostEqual(hll.cardinality(), 200, delta=30)
+
+    def test_use_without_initialization(self):
+        other = HyperLogLog(p=4)
+        for call in (lambda h: h.add('x'), lambda h: h.add_many(['x']),
+                     lambda h: h.add_range(0, 1), lambda h: h.cardinality(),
+                     lambda h: h.registers(), lambda h: h.get_register(0),
+                     lambda h: h._histogram(), lambda h: h.__reduce__(),
+                     lambda h: h.__setstate__(other.__reduce__()[2]),
+                     lambda h: h.merge(HyperLogLog.__new__(HyperLogLog)),
+                     lambda h: h.intersection_cardinality(h)):
+            hll = HyperLogLog.__new__(HyperLogLog)
+            with self.assertRaises(RuntimeError):
+                call(hll)
+        with self.assertRaises(ValueError):
+            other.merge(HyperLogLog.__new__(HyperLogLog))
+
+
 class TestSeed(unittest.TestCase):
 
     def test_full_64_bit_range(self):

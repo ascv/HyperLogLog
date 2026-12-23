@@ -2,6 +2,7 @@
 #define HLL_VERSION "3.0.0"
 
 #include <math.h>
+#include <stddef.h>
 #include <Python.h>
 #include <assert.h>
 #include <stdbool.h>
@@ -499,12 +500,24 @@ static inline int limitTokens(HyperLogLog* self)
 }
 
 
+/* Checks that __init__() was called. Returns 0 if so, -1 if not (sets an
+ * exception). flushBuffer() does this for methods that read the sketch. */
+static inline int checkInitialized(HyperLogLog* self)
+{
+    if (self->histogram != NULL) return 0;
+
+    PyErr_SetString(PyExc_RuntimeError, "HyperLogLog.__init__() was not called");
+    return -1;
+}
+
+
 /* Empties the temporary buffer into the token array. Must be called before
  * reading a sketch. This can switch the HyperLogLog to dense representation,
  * so check isSparse afterwards. Does nothing if the HyperLogLog is dense.
  * Returns 0 on success, -1 on failure (sets an exception). */
 static int flushBuffer(HyperLogLog* self)
 {
+    if (checkInitialized(self) < 0) return -1;
     if (!self->isSparse || self->bufferSize == 0) return 0;
 
     SparseEntry* buffer = self->sparseBuffer;
@@ -752,6 +765,7 @@ static inline int addElement(HyperLogLog* self, PyObject* item, const char* what
     uint64_t hash;
     Py_buffer view;
 
+    if (checkInitialized(self) < 0) return -1;
     if (getHashInput(item, what, &data, &dataLen, &view) < 0) return -1;
 
     hash = MurmurHash64A((void*)data, dataLen, self->seed);
@@ -836,6 +850,7 @@ static PyObject* HyperLogLog_add_range(HyperLogLog* self, PyObject* args)
     uint64_t start, count;
 
     if (!PyArg_ParseTuple(args, "KK", &start, &count)) return NULL;
+    if (checkInitialized(self) < 0) return NULL;
 
     for (uint64_t i = 0; i < count; i++) {
         uint64_t val = start + i;
@@ -964,14 +979,15 @@ static int convertSeed(PyObject* arg, void* seed)
 static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
 {
     static char* kwlist[] = {"p", "seed", "sparse", "max_sparse_list_size", "max_sparse_buffer_size", NULL};
-    uint64_t maxSparseListSize = 0;
-    uint64_t maxSparseBufferSize = 0;
+    uint64_t maxListSize = 0;
+    uint64_t maxBufferSize = 0;
+    uint64_t seed = 314; /* Chosen arbitrarily */
     int p = 12;
     int sparse = 1;
+    HyperLogLog new;
 
-    self->seed = 314;  /* Chosen arbitrarily */
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|iO&ikk", kwlist, &p, convertSeed, &self->seed, &sparse, &maxSparseListSize, &maxSparseBufferSize)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|iO&ikk", kwlist, &p, convertSeed, &seed, &sparse,
+        &maxListSize, &maxBufferSize)) {
         return -1;
     }
 
@@ -981,88 +997,89 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
         return -1;
     }
 
-    /* __init__() can be called again on an initialized object */
+    /* __init__() can be called again on an initialized object. Set up a copy so
+     * that the object stays as it was if this fails. */
+    new = *self;
+    new.p = (unsigned short)p;
+    new.seed = seed;
+    new.isSparse = 0;
+    new.bufferSize = 0;
+    new.maxListSize = 0;
+    new.maxBufferSize = 0;
+    new.added = 0;
+    new.cache = 0;
+    new.isCached = 0;
+    new.sparseCount = 0;
+    new.sparseCapacity = 0;
+    new.size = 1UL << p;
+    new.histogram = (uint64_t*)calloc(65, sizeof(uint64_t)); /* Keep a count of register values */
+    new.registers = NULL;
+    new.sparseRegisters = NULL;
+    new.sparseBuffer = NULL;
+
+    if (new.histogram == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+
+    new.histogram[0] = new.size; /* Set the zeroes count */
+    new.martingale = 0.0;
+    new.changeSum = (double)new.size;
+
+    if (sparse && p <= TOKEN_BITS) {
+        new.isSparse = 1;
+
+        if (maxListSize == 0) {
+            uint64_t maxDefaultSize = 1 << 20;
+
+            maxListSize = new.size/4;
+            if (maxListSize <= 4) maxListSize = 2;
+            if (maxListSize > maxDefaultSize) maxListSize = maxDefaultSize;
+        }
+
+        if (maxBufferSize == 0) {
+            uint64_t maxDefaultSize = 200000;
+
+            maxBufferSize = maxListSize/2;
+            if (maxBufferSize == 0) maxBufferSize = 1;
+            if (maxBufferSize > maxDefaultSize) maxBufferSize = maxDefaultSize;
+        }
+
+        new.maxListSize = maxListSize;
+        new.maxBufferSize = maxBufferSize;
+
+        /* The size in bytes must not overflow */
+        if (maxBufferSize <= SIZE_MAX/sizeof(SparseEntry)) {
+            new.sparseBuffer = (SparseEntry*)malloc(sizeof(SparseEntry) * maxBufferSize);
+        }
+
+        if (new.sparseBuffer == NULL) {
+            free(new.histogram);
+            PyErr_NoMemory();
+            return -1;
+        }
+    } else {
+        uint64_t bytes = denseSize(new.size);
+        new.registers = (uint8_t*)calloc(bytes, sizeof(uint8_t));
+
+        if (new.registers == NULL) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Failed to allocate %lu bytes. Use a smaller p.", bytes);
+            free(new.histogram);
+            PyErr_SetString(PyExc_MemoryError, msg);
+            return -1;
+        }
+    }
+
     free(self->histogram);
     free(self->registers);
     free(self->sparseRegisters);
     free(self->sparseBuffer);
 
-    self->p = (unsigned short)p;
-    self->isSparse = 0;
-    self->bufferSize = 0;
-    self->maxListSize = 0;
-    self->maxBufferSize = 0;
-    self->added = 0;
-    self->cache = 0;
-    self->isCached = 0;
-    self->sparseCount = 0;
-    self->sparseCapacity = 0;
-    self->size = 1UL << self->p;
-    self->histogram = (uint64_t*)calloc(65, sizeof(uint64_t)); /* Keep a count of register values */
-    self->registers = NULL;
-    self->sparseRegisters = NULL;
-    self->sparseBuffer = NULL;
-
-    if (self->histogram == NULL) {
-        PyErr_NoMemory();
-        return -1;
-    }
-
-    self->histogram[0] = self->size; /* Set the zeroes count */
-    self->martingale = 0.0;
-    self->changeSum = (double)self->size;
-
-    if (sparse && p <= TOKEN_BITS) {
-        self->isSparse = 1;
-
-        if (maxSparseListSize > 0) {
-            self->maxListSize = maxSparseListSize;
-        } else {
-            uint64_t defaultSize = self->size/4;
-            uint64_t maxDefaultSize = 1 << 20;
-
-            if (maxDefaultSize < defaultSize) {
-                self->maxListSize = maxDefaultSize;
-            } else if (defaultSize <= 4) { /* This shouldn't happen, but do something reasonable if it does */
-                self->maxListSize = 2;
-            } else {
-                self->maxListSize = defaultSize;
-            }
-        }
-
-        if (maxSparseBufferSize > 0) {
-            self->maxBufferSize = maxSparseBufferSize;
-        } else {
-            uint64_t defaultSize = self->maxListSize/2;
-            uint64_t maxDefaultSize = 200000;
-
-            if (maxDefaultSize < defaultSize) {
-                self->maxBufferSize = maxDefaultSize;
-            } else {
-                self->maxBufferSize = defaultSize > 0 ? defaultSize : 1;
-            }
-        }
-
-        /* The size in bytes must not overflow */
-        if (self->maxBufferSize <= SIZE_MAX/sizeof(SparseEntry)) {
-            self->sparseBuffer = (SparseEntry*)malloc(sizeof(SparseEntry) * self->maxBufferSize);
-        }
-
-        if (self->sparseBuffer == NULL) {
-            PyErr_NoMemory();
-            return -1;
-        }
-    } else {
-        uint64_t bytes = denseSize(self->size);
-        self->registers = (uint8_t*)calloc(bytes, sizeof(uint8_t));
-
-        if (self->registers == NULL) {
-            char msg[128];
-            snprintf(msg, sizeof(msg), "Failed to allocate %lu bytes. Use a smaller p.", bytes);
-            PyErr_SetString(PyExc_MemoryError, msg);
-            return -1;
-        }
-    }
+    /* Copy all of our fields, but not the header with the reference count */
+    memcpy((char*)self + offsetof(HyperLogLog, registers),
+        (char*)&new + offsetof(HyperLogLog, registers),
+        sizeof(HyperLogLog) - offsetof(HyperLogLog, registers));
 
     return 0;
 }
@@ -1529,6 +1546,7 @@ static PyObject* HyperLogLog_set_state(HyperLogLog* self, PyObject* args)
     int rc;
 
     if (!PyArg_ParseTuple(args, "O:setstate", &state)) return NULL;
+    if (checkInitialized(self) < 0) return NULL;
 
     if (PyTuple_Check(state)) {
         rc = setState(self, state);
