@@ -364,6 +364,42 @@ So fingerprints are for small intersections, and more registers are better for
 everything else. `cardinality()`, `registers()` and `get_register()` return the
 same as without fingerprints for a dense `HyperLogLog`.
 
+Choosing p for intersections
+----------------------------
+
+The smaller the overlap, the more registers are needed. This is the measured error
+for two sets of the same size, where the overlap is the intersection as a
+percentage of the union:
+
+![Error of the intersection estimate by overlap](https://raw.githubusercontent.com/ascv/HyperLogLog/master/docs/intersection_error.png)
+
+*Root mean square error of `intersection_cardinality()` over 1,000 simulated pairs
+per point, for a union of 1,000,000 elements in dense representation. Bars are 95%
+bootstrap confidence intervals, mostly smaller than the markers. The results are in
+`docs/intersection_error.csv` and can be reproduced with
+`docs/intersection_error.py`.*
+
+To choose `p`, take the smallest overlap that matters and find a row that reaches
+it. These are the smallest overlaps with a typical error of at most 20% or 10%,
+interpolated from the figure:
+
+| | Memory | 20% error | 10% error |
+|---|---|---|---|
+| `p=12` | 3 KB | 2.4% overlap | 5.8% overlap |
+| `p=12`, fingerprints | 6 KB | 0.8% | 2.5% |
+| `p=14` | 12 KB | 1.0% | 2.4% |
+| `p=14`, fingerprints | 24 KB | 0.3% | 0.8% |
+| `p=16` | 48 KB | 0.45% | 1.0% |
+| `p=16`, fingerprints | 96 KB | 0.1% | 0.25% |
+
+* Increasing `p` by 2 takes 4 times the memory and about halves the error.
+* Below an overlap of about 10%, use fingerprints before increasing `p`. From about
+  50% they make no difference, but `method='martingale'` helps.
+* An estimate for an overlap far below these can't be told apart from no overlap.
+* Sets of different sizes have different errors, see the table above.
+* While both HyperLogLogs are sparse the estimate is nearly exact for any overlap. A
+  higher `p` stays sparse for longer.
+
 Register representation
 -----------------------
 
