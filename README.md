@@ -360,6 +360,16 @@ intersection:
 | 0.1%, 1:50 | 107% | 79% | 52% |
 | Cardinality | 1.5% | 1.0% | 1.5% |
 
+This is the error with and without fingerprints for `p=16` and two sets of the same
+size, where the overlap is the intersection as a percentage of the union:
+
+![Error with and without fingerprints by overlap](https://raw.githubusercontent.com/ascv/HyperLogLog/master/docs/fingerprint_error.png)
+
+*Absolute error of `intersection_cardinality()` for 5,000 simulated pairs per point,
+for a union of 1,000,000 elements in dense representation. Every dot is one pair and
+the lines are the means. Up to 2% of the dots in a column are below the axis. The
+edge at 100% is from estimates of zero. Made with `docs/fingerprint_error.py`.*
+
 So fingerprints are for small intersections, and more registers are better for
 everything else. `cardinality()`, `registers()` and `get_register()` return the
 same as without fingerprints for a dense `HyperLogLog`.
