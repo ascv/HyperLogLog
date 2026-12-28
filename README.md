@@ -49,7 +49,7 @@ Changelog
   registers are allocated up front (96 MiB for `p=27`). Sparse HyperLogLogs of
   this size that were pickled in 3.x can't be loaded, because their registers
   were already wrong (see bug fixes).
-* The pickle format has changed. Objects pickled in 3.x can be loaded, but
+* The pickle format has changed, it now uses the same bytes as `to_bytes()`. Objects pickled in 3.x can be loaded, but
   objects pickled in 4.0 can't be loaded in 3.x. A sparse `HyperLogLog` from
   3.x becomes dense when loaded, because it lacks the extra hash bits that
   sparse representation now stores. Its registers and estimate are the same.
@@ -79,6 +79,8 @@ Changelog
   error than the default for HyperLogLogs that are not merged. It is also
   available for `intersection_cardinality()`, where it helps if the intersection
   is large.
+* Added `to_bytes()` and `from_bytes()` for storing a HyperLogLog in a documented
+  format that doesn't depend on Python and that is safe to load.
 * Added `add_many(iterable)` for adding every element of an iterable in one
   call. This is about twice as fast as calling `add()` in a loop on a list.
 * `add()` and `hash()` now also accept `bytearray`, `memoryview` and other
@@ -449,6 +451,57 @@ The buffer size can be set using `max_sparse_buffer_size`:
 ```
 >>> hll = HyperLogLog(p=15, max_sparse_buffer_size=10**5)
 ```
+
+Saving and loading
+------------------
+
+`to_bytes()` and `from_bytes()` store a `HyperLogLog` in a file, a database or a
+cache:
+```
+>>> hll = HyperLogLog(p=12)
+>>> hll.add_many(['one', 'two', 'three'])
+>>> data = hll.to_bytes()
+>>> len(data)
+52
+>>> HyperLogLog.from_bytes(data).cardinality()
+3
+```
+
+Nothing is lost except the buffer sizes. `from_bytes()` checks the data and raises
+`ValueError` if it is not valid, so unlike a pickle it can't run code. `pickle` and
+`copy` work too, and use the same bytes.
+
+The format starts with a header of 40 bytes. All numbers are unsigned and
+little-endian unless noted otherwise:
+
+| Offset | Size | Description |
+|---|---|---|
+| 0 | 3 | `HLL` in ASCII |
+| 3 | 1 | Version of the format, 1 |
+| 4 | 1 | Hash function, 0 for MurmurHash64A |
+| 5 | 1 | `p` |
+| 6 | 1 | 1 for sparse representation, 0 for dense |
+| 7 | 1 | Fingerprint bits per register: 6, or 0 without fingerprints |
+| 8 | 8 | Seed |
+| 16 | 8 | Number of times an element was added |
+| 24 | 8 | Martingale estimate as an IEEE 754 double, 0 if sparse |
+| 32 | 8 | Length of the data in bytes |
+| 40 | | Data |
+
+The register of an element is given by the first (highest) `p` bits of its hash.
+The rank is the position of the first set bit after them, counting from 1, or
+`65 - p` if there is none. The fingerprint is the last 6 bits of the hash.
+
+* **Dense:** the value of every register in order, packed without gaps and starting
+  at the highest bit of the first byte. A value has 6 bits, the rank. With
+  fingerprints it has 12 bits, `rank << 6 | fingerprint`. A register without
+  elements is 0. Each register holds the largest value of its elements.
+* **Sparse:** a 4 byte integer for each token, in increasing order. Without
+  fingerprints it is `index << 6 | rank`, where the index is the first 26 bits of
+  the hash and the rank is counted from there, up to 39. If tokens have the same
+  index only the largest is kept. With fingerprints it is
+  `index << 12 | rank << 6 | fingerprint`, where the index is the first 20 bits and
+  the rank is up to 45. All different tokens are kept.
 
 Martingale estimator
 --------------------

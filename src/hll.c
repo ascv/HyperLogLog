@@ -56,6 +56,8 @@ typedef struct {
     uint64_t maxListSize; /* Used to derive default maxBufferSize */
 } HyperLogLog;
 
+static PyTypeObject HyperLogLogType;
+
 
 /* ============================ Register values ============================ */
 /*
@@ -1101,31 +1103,14 @@ static int convertSeed(PyObject* arg, void* seed)
 }
 
 
-static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
+/* Sets up a HyperLogLog without elements. maxListSize and maxBufferSize can be 0
+ * for the default sizes. The object can already be initialized, and stays as it
+ * was if this fails. Returns 0 on success, -1 on failure (sets an exception). */
+static int initSketch(HyperLogLog* self, unsigned p, uint64_t seed, bool sparse,
+    bool fingerprints, uint64_t maxListSize, uint64_t maxBufferSize)
 {
-    static char* kwlist[] = {"p", "seed", "sparse", "max_sparse_list_size", "max_sparse_buffer_size", "fingerprints", NULL};
-    uint64_t maxListSize = 0;
-    uint64_t maxBufferSize = 0;
-    uint64_t seed = 314; /* Chosen arbitrarily */
-    int p = 12;
-    int sparse = 1;
-    int fingerprints = 0;
-    HyperLogLog new;
+    HyperLogLog new = *self;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|iO&ikkp", kwlist, &p, convertSeed, &seed, &sparse,
-        &maxListSize, &maxBufferSize, &fingerprints)) {
-        return -1;
-    }
-
-    if (p < 2 || p > 63) {
-        char* msg = "p is out of range";
-        PyErr_SetString(PyExc_ValueError, msg);
-        return -1;
-    }
-
-    /* __init__() can be called again on an initialized object. Set up a copy so
-     * that the object stays as it was if this fails. */
-    new = *self;
     setLayout(&new, fingerprints);
     new.p = (unsigned short)p;
     new.seed = seed;
@@ -1209,6 +1194,30 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
         sizeof(HyperLogLog) - offsetof(HyperLogLog, registers));
 
     return 0;
+}
+
+
+static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
+{
+    static char* kwlist[] = {"p", "seed", "sparse", "max_sparse_list_size", "max_sparse_buffer_size", "fingerprints", NULL};
+    uint64_t maxListSize = 0;
+    uint64_t maxBufferSize = 0;
+    uint64_t seed = 314; /* Chosen arbitrarily */
+    int p = 12;
+    int sparse = 1;
+    int fingerprints = 0;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|iO&ikkp", kwlist, &p, convertSeed, &seed, &sparse,
+        &maxListSize, &maxBufferSize, &fingerprints)) {
+        return -1;
+    }
+
+    if (p < 2 || p > 63) {
+        PyErr_SetString(PyExc_ValueError, "p is out of range");
+        return -1;
+    }
+
+    return initSketch(self, (unsigned)p, seed, sparse, fingerprints, maxListSize, maxBufferSize);
 }
 
 
@@ -1372,54 +1381,101 @@ static PyObject* HyperLogLog_new(PyTypeObject* type, PyObject*args, PyObject* kw
 }
 
 
+/* ============================= Serialization ============================= */
 /*
- * Serialization method to pickle a HyperLogLog object.
+ * to_bytes() writes a header of 40 bytes, followed by the data. Pickles contain
+ * the same bytes. All numbers are little-endian:
  *
- * The state is a tuple:
+ *     Offset  Size  Description
+ *     ------  ----  -----------
+ *     0       3     "HLL"
+ *     3       1     version of the format, 1
+ *     4       1     hash function, 0 for MurmurHash64A
+ *     5       1     p
+ *     6       1     1 if the data are tokens (sparse), 0 if registers (dense)
+ *     7       1     number of fingerprint bits per register, 0 or 6
+ *     8       8     seed
+ *     16      8     number of elements added
+ *     24      8     martingale estimate as an IEEE 754 double, 0 if sparse
+ *     32      8     length of the data in bytes
+ *     40            data
  *
- *     Index  Description
- *     -----  -----------
- *     0      version of the state format (STATE_VERSION)
- *     1      added field
- *     2      isSparse field
- *     3      number of fingerprint bits in the tokens or registers, 0 if unused
- *     4      bytes object with the tokens if sparse, otherwise the registers
- *     5      martingale estimate as a float, 0 if sparse
+ * Tokens are stored as 32 bit integers in increasing order. Registers are
+ * stored in the 6 or 12 bit encoding described above, without the padding byte.
  *
- * Tokens are stored as 32 bit little-endian integers in increasing order.
- * Registers are stored in the 6 or 12 bit encoding described above, without
- * the padding byte. Versions before 4.0 used a list, see setLegacyState().
+ * The format is documented in the README, so that other programs can use it. A
+ * change that those can't read needs a new version, and from_bytes() must keep
+ * reading the old ones. Versions before 4.0 pickled a list, see setLegacyState().
  */
-#define STATE_VERSION 2
+#define FORMAT_VERSION 1
+#define HEADER_SIZE 40
 
-static PyObject* HyperLogLog_reduce(HyperLogLog* self)
+
+static void writeInt(uint8_t* out, uint64_t value, unsigned bytes)
 {
-    PyObject* data;
+    for (unsigned i = 0; i < bytes; i++) out[i] = (uint8_t)(value >> 8*i);
+}
 
+
+static uint64_t readInt(const uint8_t* in, unsigned bytes)
+{
+    uint64_t value = 0;
+
+    for (unsigned i = 0; i < bytes; i++) value |= (uint64_t)in[i] << 8*i;
+
+    return value;
+}
+
+
+/* Serializes a HyperLogLog. */
+static PyObject* HyperLogLog_to_bytes(HyperLogLog* self)
+{
     if (flushBuffer(self) < 0) return NULL;
 
+    uint64_t length = self->isSparse ? self->sparseCount*4 : denseSize(self) - 1;
+    double martingale = self->isSparse ? 0.0 : self->martingale;
+    uint64_t martingaleBits;
+    PyObject* result = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(HEADER_SIZE + length));
+
+    if (result == NULL) return NULL;
+
+    uint8_t* out = (uint8_t*)PyBytes_AS_STRING(result);
+
+    memcpy(&martingaleBits, &martingale, sizeof(martingaleBits));
+    memcpy(out, "HLL", 3);
+    out[3] = FORMAT_VERSION;
+    out[4] = 0;
+    out[5] = (uint8_t)self->p;
+    out[6] = self->isSparse;
+    out[7] = self->fingerprintBits;
+    writeInt(out + 8, self->seed, 8);
+    writeInt(out + 16, self->added, 8);
+    writeInt(out + 24, martingaleBits, 8);
+    writeInt(out + 32, length, 8);
+    out += HEADER_SIZE;
+
     if (self->isSparse) {
-        data = PyBytes_FromStringAndSize(NULL, self->sparseCount * 4);
-        if (data == NULL) return NULL;
-
-        uint8_t* out = (uint8_t*)PyBytes_AS_STRING(data);
-
         for (uint64_t i = 0; i < self->sparseCount; i++) {
-            SparseEntry token = self->sparseRegisters[i];
-            for (int j = 0; j < 4; j++) *out++ = (uint8_t)(token >> 8*j);
+            writeInt(out + 4*i, self->sparseRegisters[i], 4);
         }
     } else {
-        data = PyBytes_FromStringAndSize((char*)self->registers,
-            denseSize(self) - 1);
-        if (data == NULL) return NULL;
+        memcpy(out, self->registers, length);
     }
 
-    return Py_BuildValue("(O(iKiiii)(iKiiNd))", Py_TYPE(self),
-        (int)self->p, (unsigned long long)self->seed, (int)self->isSparse,
-        0, 0, (int)self->fingerprintBits, /* 0 for the default buffer sizes */
-        STATE_VERSION, (unsigned long long)self->added, (int)self->isSparse,
-        (int)self->fingerprintBits, data,
-        self->isSparse ? 0.0 : self->martingale);
+    return result;
+}
+
+
+/* Pickles a HyperLogLog. The state holds everything, but passing p and the seed
+ * to the constructor lets subclasses that need them be unpickled. */
+static PyObject* HyperLogLog_reduce(HyperLogLog* self)
+{
+    PyObject* state = HyperLogLog_to_bytes(self);
+
+    if (state == NULL) return NULL;
+
+    return Py_BuildValue("(O(iK)N)", Py_TYPE(self), (int)self->p,
+        (unsigned long long)self->seed, state);
 }
 
 
@@ -1474,133 +1530,197 @@ static void replaceContents(HyperLogLog* self, SparseEntry* tokens, uint64_t cou
 }
 
 
-/* Restores the state written by HyperLogLog_reduce(). Returns 0 on success,
- * -1 on failure (sets an exception). */
-static int setState(HyperLogLog* self, PyObject* state)
+/* Checks a header and the length of the data after it. Sets the fields that the
+ * header describes in *header, which is not otherwise usable as a HyperLogLog.
+ * Returns 0 on success, -1 on failure (sets an exception). */
+static int readHeader(HyperLogLog* header, const uint8_t* bytes, uint64_t length)
 {
-    uint64_t version, added, isSparse, fingerprintBits;
-    double martingale;
-    PyObject* data;
+    const char* error = NULL;
+    uint64_t martingaleBits;
 
-    if (PyTuple_GET_SIZE(state) < 1) {
-        PyErr_SetString(PyExc_ValueError, "state is too short");
+    memset(header, 0, sizeof(*header));
+
+    if (length < 4 || memcmp(bytes, "HLL", 3) != 0) {
+        PyErr_SetString(PyExc_ValueError, "data is not a serialized HyperLogLog");
         return -1;
     }
 
-    if (getStateValue(PyTuple_GET_ITEM(state, 0), &version) < 0) return -1;
-
-    if (version != STATE_VERSION) {
-        PyErr_Format(PyExc_ValueError, "unsupported state version %llu",
-            (unsigned long long)version);
+    if (bytes[3] != FORMAT_VERSION) {
+        PyErr_Format(PyExc_ValueError, "unsupported format version %d", (int)bytes[3]);
         return -1;
     }
 
-    if (PyTuple_GET_SIZE(state) != 6) {
-        PyErr_SetString(PyExc_ValueError, "state has the wrong length");
+    if (length < HEADER_SIZE) {
+        PyErr_SetString(PyExc_ValueError, "data is too short");
         return -1;
     }
 
-    if (getStateValue(PyTuple_GET_ITEM(state, 1), &added) < 0) return -1;
-    if (getStateValue(PyTuple_GET_ITEM(state, 2), &isSparse) < 0) return -1;
+    setLayout(header, bytes[7] != 0);
+    header->p = bytes[5];
+    header->isSparse = bytes[6] != 0;
+    header->seed = readInt(bytes + 8, 8);
+    header->added = readInt(bytes + 16, 8);
+    martingaleBits = readInt(bytes + 24, 8);
+    memcpy(&header->martingale, &martingaleBits, sizeof(martingaleBits));
 
-    if (getStateValue(PyTuple_GET_ITEM(state, 3), &fingerprintBits) < 0) return -1;
+    if (bytes[4] != 0) {
+        error = "data uses an unknown hash function";
+    } else if (header->p < 2 || header->p > 63) {
+        error = "data has an invalid p";
+    } else if (bytes[6] > 1 || (header->isSparse && header->p > header->tokenBits)) {
+        error = "data has an invalid representation";
+    } else if (bytes[7] != header->fingerprintBits) {
+        error = "data has an unsupported number of fingerprint bits";
+    } else if (!(header->martingale >= 0.0) || /* Also true for NaN */
+               (header->isSparse && header->martingale != 0.0)) {
+        error = "data has an invalid martingale estimate";
+    } else {
+        uint64_t dataLength = readInt(bytes + 32, 8);
 
-    data = PyTuple_GET_ITEM(state, 4);
+        header->size = 1ULL << header->p;
 
-    if (!PyBytes_Check(data)) {
-        PyErr_SetString(PyExc_TypeError, "state data must be bytes");
-        return -1;
-    }
-
-    martingale = PyFloat_AsDouble(PyTuple_GET_ITEM(state, 5));
-    if (martingale == -1.0 && PyErr_Occurred()) return -1;
-
-    if (!(martingale >= 0.0)) { /* Also true for NaN */
-        PyErr_SetString(PyExc_ValueError, "state has an invalid estimate");
-        return -1;
-    }
-
-    /* The storage was allocated by the constructor */
-    if ((isSparse != 0) != (self->isSparse != 0) ||
-        fingerprintBits != self->fingerprintBits) {
-        PyErr_SetString(PyExc_ValueError,
-            "state representation does not match the constructor arguments");
-        return -1;
-    }
-
-    const uint8_t* bytes = (const uint8_t*)PyBytes_AS_STRING(data);
-    uint64_t length = (uint64_t)PyBytes_GET_SIZE(data);
-
-    if (self->isSparse) {
-        uint64_t count = length/4;
-        SparseEntry* tokens;
-
-        if (length % 4 != 0) {
-            PyErr_SetString(PyExc_ValueError, "state data has the wrong length");
-            return -1;
+        if (dataLength != length - HEADER_SIZE ||
+            (header->isSparse ? dataLength % 4 != 0 : dataLength != denseSize(header) - 1)) {
+            error = "data has the wrong length";
         }
-
-        tokens = (SparseEntry*)malloc(length ? length : 1);
-
-        if (tokens == NULL) {
-            PyErr_NoMemory();
-            return -1;
-        }
-
-        for (uint64_t i = 0; i < count; i++, bytes += 4) {
-            tokens[i] = (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 |
-                (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
-
-            uint64_t rank = valueRank(self, tokens[i]) & ((1UL << RANK_BITS) - 1);
-
-            if (rank == 0 || rank > 64UL - self->tokenBits + 1 ||
-                (i > 0 && tokenKey(self, tokens[i]) <= tokenKey(self, tokens[i - 1]))) {
-                PyErr_SetString(PyExc_ValueError, "state has an invalid token");
-                free(tokens);
-                return -1;
-            }
-        }
-
-        replaceContents(self, tokens, count, NULL, NULL, added);
-
-        return limitTokens(self);
     }
 
-    uint64_t histogram[65] = {0};
-    uint8_t* registers;
-
-    if (length != denseSize(self) - 1) {
-        PyErr_SetString(PyExc_ValueError, "state data has the wrong length");
+    if (error != NULL) {
+        PyErr_SetString(PyExc_ValueError, error);
         return -1;
     }
 
-    registers = (uint8_t*)malloc(length + 1);
+    return 0;
+}
+
+
+/* Reads count tokens. Returns an array, or NULL on failure (sets an exception). */
+static SparseEntry* readTokens(HyperLogLog* header, const uint8_t* bytes, uint64_t count)
+{
+    SparseEntry* tokens = (SparseEntry*)malloc(count ? count*sizeof(SparseEntry) : 1);
+
+    if (tokens == NULL) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+
+    for (uint64_t i = 0; i < count; i++) {
+        tokens[i] = (SparseEntry)readInt(bytes + 4*i, 4);
+
+        uint64_t rank = valueRank(header, tokens[i]) & ((1UL << RANK_BITS) - 1);
+
+        if (rank == 0 || rank > 64UL - header->tokenBits + 1 ||
+            (i > 0 && tokenKey(header, tokens[i]) <= tokenKey(header, tokens[i - 1]))) {
+            PyErr_SetString(PyExc_ValueError, "data has an invalid token");
+            free(tokens);
+            return NULL;
+        }
+    }
+
+    return tokens;
+}
+
+
+/* Reads dense registers and counts their ranks in histogram, which must be
+ * zero. Returns an array, or NULL on failure (sets an exception). */
+static uint8_t* readRegisters(HyperLogLog* header, const uint8_t* bytes, uint64_t* histogram)
+{
+    uint64_t length = denseSize(header) - 1;
+    uint8_t* registers = (uint8_t*)malloc(length + 1);
 
     if (registers == NULL) {
         PyErr_NoMemory();
-        return -1;
+        return NULL;
     }
 
     memcpy(registers, bytes, length);
     registers[length] = 0; /* Padding */
 
-    for (uint64_t i = 0; i < self->size; i++) {
-        uint64_t value = getDenseRegister(i, self->valueBits, registers);
-        uint64_t rank = valueRank(self, value);
+    for (uint64_t i = 0; i < header->size; i++) {
+        uint64_t value = getDenseRegister(i, header->valueBits, registers);
+        uint64_t rank = valueRank(header, value);
 
         /* A register without elements has no fingerprint */
-        if (rank > maxRank(self) || (rank == 0 && value != 0)) {
-            PyErr_SetString(PyExc_ValueError, "state has an invalid register value");
+        if (rank > maxRank(header) || (rank == 0 && value != 0)) {
+            PyErr_SetString(PyExc_ValueError, "data has an invalid register");
             free(registers);
-            return -1;
+            return NULL;
         }
 
         histogram[rank]++;
     }
 
-    replaceContents(self, NULL, 0, registers, histogram, added);
-    self->martingale = martingale;
+    return registers;
+}
+
+
+/* Replaces a HyperLogLog, including p and the seed, with a serialized one. The
+ * bytes are validated in full first, and the object stays as it was if they are
+ * not valid. Returns 0 on success, -1 on failure (sets an exception). */
+static int loadBytes(HyperLogLog* self, const uint8_t* bytes, uint64_t length)
+{
+    HyperLogLog header;
+    SparseEntry* tokens = NULL;
+    uint8_t* registers = NULL;
+    uint64_t histogram[65] = {0};
+    uint64_t count = 0;
+
+    if (readHeader(&header, bytes, length) < 0) return -1;
+
+    if (header.isSparse) {
+        count = (length - HEADER_SIZE)/4;
+        tokens = readTokens(&header, bytes + HEADER_SIZE, count);
+        if (tokens == NULL) return -1;
+    } else {
+        registers = readRegisters(&header, bytes + HEADER_SIZE, histogram);
+        if (registers == NULL) return -1;
+    }
+
+    if (initSketch(self, header.p, header.seed, header.isSparse,
+        header.fingerprintBits > 0, 0, 0) < 0) {
+        free(tokens);
+        free(registers);
+        return -1;
+    }
+
+    replaceContents(self, tokens, count, registers, histogram, header.added);
+
+    if (self->isSparse) return limitTokens(self);
+
+    self->martingale = header.martingale;
     return 0;
+}
+
+
+/* Creates a HyperLogLog from the result of to_bytes(). */
+static PyObject* HyperLogLog_from_bytes(PyObject* cls, PyObject* data)
+{
+    PyObject* result = NULL;
+    HyperLogLog header;
+    Py_buffer view;
+
+    if (PyObject_GetBuffer(data, &view, PyBUF_SIMPLE) < 0) return NULL;
+
+    /* Check the header first, so that the constructor only allocates registers
+     * that are part of the data */
+    if (readHeader(&header, (const uint8_t*)view.buf, (uint64_t)view.len) == 0) {
+        result = PyObject_CallFunction(cls, "iK", (int)header.p,
+            (unsigned long long)header.seed);
+    }
+
+    if (result != NULL && !PyObject_TypeCheck(result, &HyperLogLogType)) {
+        PyErr_Format(PyExc_TypeError, "%R did not return a HyperLogLog", cls);
+        Py_CLEAR(result);
+    }
+
+    if (result != NULL && loadBytes((HyperLogLog*)result, (const uint8_t*)view.buf,
+        (uint64_t)view.len) < 0) {
+        Py_CLEAR(result);
+    }
+
+    PyBuffer_Release(&view);
+
+    return result;
 }
 
 
@@ -1717,12 +1837,13 @@ static PyObject* HyperLogLog_set_state(HyperLogLog* self, PyObject* args)
     if (!PyArg_ParseTuple(args, "O:setstate", &state)) return NULL;
     if (checkInitialized(self) < 0) return NULL;
 
-    if (PyTuple_Check(state)) {
-        rc = setState(self, state);
+    if (PyBytes_Check(state)) {
+        rc = loadBytes(self, (const uint8_t*)PyBytes_AS_STRING(state),
+            (uint64_t)PyBytes_GET_SIZE(state));
     } else if (PyList_Check(state)) {
         rc = setLegacyState(self, state);
     } else {
-        PyErr_SetString(PyExc_TypeError, "state must be a tuple or a list");
+        PyErr_SetString(PyExc_TypeError, "state must be bytes or a list");
         return NULL;
     }
 
@@ -1783,6 +1904,12 @@ static PyMethodDef HyperLogLog_methods[] = {
     },
     {"_get_meta", (PyCFunction)HyperLogLog__get_meta, METH_NOARGS,
      "Get the values of internal attributes."
+    },
+    {"to_bytes", (PyCFunction)HyperLogLog_to_bytes, METH_NOARGS,
+     "Serialize to bytes. Use from_bytes() to restore it."
+    },
+    {"from_bytes", (PyCFunction)HyperLogLog_from_bytes, METH_O | METH_CLASS,
+     "Create a HyperLogLog from the result of to_bytes()."
     },
     {"__reduce__", (PyCFunction)HyperLogLog_reduce, METH_NOARGS,
      "Serialization helper function for pickling."
