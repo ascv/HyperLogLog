@@ -24,6 +24,12 @@ typedef uint32_t SparseEntry;
 /* Number of fingerprint bits per register, if they are used */
 #define FINGERPRINT_BITS 6
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NOINLINE __attribute__((noinline))
+#else
+#define NOINLINE
+#endif
+
 typedef struct {
     PyObject_HEAD
     uint8_t* registers; /* Densely encoded registers */
@@ -533,6 +539,9 @@ static double estimateFromTokens(HyperLogLog* self, uint64_t count)
      * probability 1/4 + 1/16 + ... = 1/3. */
     double keys = (double)(1UL << 26)*(self->fingerprintBits ? 3.0 : 1.0);
 
+    /* Only possible with invented tokens passed to from_bytes() */
+    if ((double)count >= keys) return INFINITY;
+
     return -keys*log1p(-(double)count/keys);
 }
 
@@ -836,16 +845,32 @@ static PyObject* HyperLogLog__histogram(HyperLogLog* self)
 }
 
 
-static void HyperLogLog_dealloc(HyperLogLog* self)
+/* Frees the memory that a HyperLogLog refers to. */
+static void freeContents(HyperLogLog* self)
 {
     free(self->histogram);
     free(self->registers);
+    free(self->sparseRegisters);
+    free(self->sparseBuffer);
+}
 
-    if (self->isSparse) {
-        free(self->sparseRegisters);
-        free(self->sparseBuffer);
-    }
 
+/* Replaces everything in a HyperLogLog by the fields of another one, which must
+ * not be used or freed afterwards. */
+static void moveContents(HyperLogLog* self, HyperLogLog* new)
+{
+    freeContents(self);
+
+    /* Copy all of our fields, but not the header with the reference count */
+    memcpy((char*)self + offsetof(HyperLogLog, registers),
+        (char*)new + offsetof(HyperLogLog, registers),
+        sizeof(HyperLogLog) - offsetof(HyperLogLog, registers));
+}
+
+
+static void HyperLogLog_dealloc(HyperLogLog* self)
+{
+    freeContents(self);
     Py_TYPE(self)->tp_free((PyObject*) self);
 }
 
@@ -1191,16 +1216,7 @@ static int initSketch(HyperLogLog* self, unsigned p, uint64_t seed, bool sparse,
         }
     }
 
-    free(self->histogram);
-    free(self->registers);
-    free(self->sparseRegisters);
-    free(self->sparseBuffer);
-
-    /* Copy all of our fields, but not the header with the reference count */
-    memcpy((char*)self + offsetof(HyperLogLog, registers),
-        (char*)&new + offsetof(HyperLogLog, registers),
-        sizeof(HyperLogLog) - offsetof(HyperLogLog, registers));
-
+    moveContents(self, &new);
     return 0;
 }
 
@@ -1258,28 +1274,35 @@ static int prepareOther(HyperLogLog* self, PyObject* object)
 }
 
 
-/* Merges the registers of another dense HyperLogLog, which has at least as many.
- * See updateDenseRegister() for the arguments and return value.
- *
- * If it has more, each register here covers several of the other one. They give
- * the same ranks as if the elements had been added here. The fingerprints can be
- * different: each of the other registers only has the fingerprint of the element
- * with the highest rank, but if the additional index bits aren't all zero they
- * determine the rank here, and then the largest fingerprint of all elements
- * counts. This is rare once every register has seen a few elements. */
+/* Merges the registers of another dense HyperLogLog of the same size. See
+ * updateDenseRegister() for the arguments and return value. */
 static inline bool mergeDense(HyperLogLog* self, HyperLogLog* other, unsigned bits)
 {
-    unsigned shift = other->p - self->p;
     bool changed = false;
 
-    if (shift == 0) {
-        for (uint64_t index = 0; index < self->size; index++) {
-            changed |= updateDenseRegister(self, index,
-                getDenseRegister(index, bits, other->registers), bits);
-        }
-
-        return changed;
+    for (uint64_t index = 0; index < self->size; index++) {
+        changed |= updateDenseRegister(self, index,
+            getDenseRegister(index, bits, other->registers), bits);
     }
+
+    return changed;
+}
+
+
+/* Like mergeDense(), for one that has more registers. Each register here covers
+ * several of the other one. They give the same ranks as if the elements had been
+ * added here. The fingerprints can be different: each of the other registers only
+ * has the fingerprint of the element with the highest rank, but if the additional
+ * index bits aren't all zero they determine the rank here, and then the largest
+ * fingerprint of all elements counts. This is rare once every register of the
+ * other one has seen a few elements.
+ *
+ * This is a separate function because mergeDense() is slower if it does both. */
+static bool NOINLINE mergeLargerDense(HyperLogLog* self, HyperLogLog* other)
+{
+    unsigned shift = other->p - self->p;
+    unsigned bits = self->valueBits;
+    bool changed = false;
 
     for (uint64_t index = 0; index < other->size; index++) {
         uint64_t value = getDenseRegister(index, bits, other->registers);
@@ -1321,6 +1344,8 @@ static int mergeSketch(HyperLogLog* self, HyperLogLog* other)
             tokenRegister(other, other->sparseRegisters[i], self->p, &index, &value);
             changed |= updateDenseRegister(self, index, value, self->valueBits);
         }
+    } else if (other->p > self->p) {
+        changed = mergeLargerDense(self, other);
     } else {
         changed = self->fingerprintBits ?
             mergeDense(self, other, RANK_BITS + FINGERPRINT_BITS) :
@@ -1442,12 +1467,22 @@ static PyObject* HyperLogLog_or(PyObject* a, PyObject* b)
 }
 
 
-/* Estimates the cardinality of the union with another HyperLogLog. */
+static uint64_t countCommonTokens(HyperLogLog* a, HyperLogLog* b);
+
+/* Estimates the cardinality of the union with another HyperLogLog. Uses the tokens
+ * if both are sparse, even if there are too many for a sparse union. */
 static PyObject* HyperLogLog_union_cardinality(HyperLogLog* self, PyObject* object)
 {
     if (prepareOther(self, object) < 0) return NULL;
 
-    HyperLogLog* both = uniteSketches(self, (HyperLogLog*)object);
+    HyperLogLog* other = (HyperLogLog*)object;
+
+    if (self->isSparse && other->isSparse) {
+        return PyLong_FromUnsignedLongLong(roundEstimate(estimateFromTokens(self,
+            self->sparseCount + other->sparseCount - countCommonTokens(self, other))));
+    }
+
+    HyperLogLog* both = uniteSketches(self, other);
     if (both == NULL) return NULL;
 
     PyObject* result = PyLong_FromUnsignedLongLong(roundEstimate(estimateSize(both)));
@@ -1519,11 +1554,9 @@ static PyObject* HyperLogLog_sizeof(HyperLogLog* self)
 
 static double intersectRegisters(HyperLogLog* a, HyperLogLog* b, double sizeA, double sizeB);
 
-/* Estimates the intersection cardinality of two sparse HyperLogLogs. Uses
- * |A| + |B| - |A or B|, where every term is estimated from a number of tokens
- * and so nearly exact. This also corrects for different elements of A and B
- * that share a token key. The buffers must be empty. */
-static double intersectTokens(HyperLogLog* a, HyperLogLog* b)
+/* Counts the token keys that two sparse HyperLogLogs have in common. The buffers
+ * must be empty. */
+static uint64_t countCommonTokens(HyperLogLog* a, HyperLogLog* b)
 {
     uint64_t i = 0, j = 0, common = 0;
 
@@ -1536,6 +1569,17 @@ static double intersectTokens(HyperLogLog* a, HyperLogLog* b)
         j += keyB <= keyA;
     }
 
+    return common;
+}
+
+
+/* Estimates the intersection cardinality of two sparse HyperLogLogs. Uses
+ * |A| + |B| - |A or B|, where every term is estimated from a number of tokens
+ * and so nearly exact. This also corrects for different elements of A and B
+ * that share a token key. The buffers must be empty. */
+static double intersectTokens(HyperLogLog* a, HyperLogLog* b)
+{
+    uint64_t common = countCommonTokens(a, b);
     double estimate = estimateFromTokens(a, a->sparseCount) +
         estimateFromTokens(b, b->sparseCount) -
         estimateFromTokens(a, a->sparseCount + b->sparseCount - common);
@@ -1871,11 +1915,11 @@ static uint8_t* readRegisters(HyperLogLog* header, const uint8_t* bytes, uint64_
 
 
 /* Replaces a HyperLogLog, including p and the seed, with a serialized one. The
- * bytes are validated in full first, and the object stays as it was if they are
- * not valid. Returns 0 on success, -1 on failure (sets an exception). */
+ * object stays as it was if this fails, for example because the bytes are not
+ * valid. Returns 0 on success, -1 on failure (sets an exception). */
 static int loadBytes(HyperLogLog* self, const uint8_t* bytes, uint64_t length)
 {
-    HyperLogLog header;
+    HyperLogLog header, new;
     SparseEntry* tokens = NULL;
     uint8_t* registers = NULL;
     uint64_t histogram[65] = {0};
@@ -1892,18 +1936,25 @@ static int loadBytes(HyperLogLog* self, const uint8_t* bytes, uint64_t length)
         if (registers == NULL) return -1;
     }
 
-    if (initSketch(self, header.p, header.seed, header.isSparse,
+    memset(&new, 0, sizeof(new));
+
+    if (initSketch(&new, header.p, header.seed, header.isSparse,
         header.fingerprintBits > 0, 0, 0) < 0) {
         free(tokens);
         free(registers);
         return -1;
     }
 
-    replaceContents(self, tokens, count, registers, histogram, header.added);
+    replaceContents(&new, tokens, count, registers, histogram, header.added);
 
-    if (self->isSparse) return limitTokens(self);
+    if (!new.isSparse) {
+        new.martingale = header.martingale;
+    } else if (limitTokens(&new) < 0) {
+        freeContents(&new);
+        return -1;
+    }
 
-    self->martingale = header.martingale;
+    moveContents(self, &new);
     return 0;
 }
 
@@ -2120,7 +2171,7 @@ static PyMethodDef HyperLogLog_methods[] = {
     {"merge", (PyCFunction)HyperLogLog_merge, METH_VARARGS,
      PyDoc_STR("merge($self, other, /)\n--\n\n"
      "Add all elements of another HyperLogLog. It must have the same seed, the\n"
-     "same or a larger p, and fingerprints if this one has them.")
+     "same or a larger p, and the same setting for fingerprints.")
     },
     {"reduce", (PyCFunction)(void(*)(void))HyperLogLog_reduce_p, METH_VARARGS | METH_KEYWORDS,
      PyDoc_STR("reduce($self, p)\n--\n\n"
@@ -2128,8 +2179,8 @@ static PyMethodDef HyperLogLog_methods[] = {
     },
     {"union_cardinality", (PyCFunction)HyperLogLog_union_cardinality, METH_O,
      PyDoc_STR("union_cardinality($self, other, /)\n--\n\n"
-     "Estimate the number of elements in either HyperLogLog. Same as\n"
-     "(self | other).cardinality().")
+     "Estimate the number of elements in at least one of both HyperLogLogs. This is\n"
+     "nearly exact if both are sparse, otherwise it is (self | other).cardinality().")
     },
     {"intersection_cardinality", (PyCFunction)(void(*)(void))HyperLogLog_intersection_cardinality, METH_VARARGS | METH_KEYWORDS,
      PyDoc_STR("intersection_cardinality($self, other, method='default')\n--\n\n"
