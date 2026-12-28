@@ -1416,6 +1416,107 @@ static PyObject* HyperLogLog_reduce_p(HyperLogLog* self, PyObject* args, PyObjec
 }
 
 
+/* Gets the union of two HyperLogLogs, with the smaller number of registers of the
+ * two. The buffers must be empty. Returns a new reference, or NULL on failure
+ * (sets an exception). */
+static HyperLogLog* uniteSketches(HyperLogLog* a, HyperLogLog* b)
+{
+    HyperLogLog* result = copySketch(a, a->p < b->p ? a->p : b->p);
+
+    if (result != NULL && mergeSketch(result, b) < 0) Py_CLEAR(result);
+
+    return result;
+}
+
+
+/* The | operator. Like for the built-in sets the result is not of a subclass. */
+static PyObject* HyperLogLog_or(PyObject* a, PyObject* b)
+{
+    if (!PyObject_TypeCheck(a, &HyperLogLogType) || !PyObject_TypeCheck(b, &HyperLogLogType)) {
+        Py_RETURN_NOTIMPLEMENTED;
+    }
+
+    if (prepareOther((HyperLogLog*)a, b) < 0) return NULL;
+
+    return (PyObject*)uniteSketches((HyperLogLog*)a, (HyperLogLog*)b);
+}
+
+
+/* Estimates the cardinality of the union with another HyperLogLog. */
+static PyObject* HyperLogLog_union_cardinality(HyperLogLog* self, PyObject* object)
+{
+    if (prepareOther(self, object) < 0) return NULL;
+
+    HyperLogLog* both = uniteSketches(self, (HyperLogLog*)object);
+    if (both == NULL) return NULL;
+
+    PyObject* result = PyLong_FromUnsignedLongLong(roundEstimate(estimateSize(both)));
+    Py_DECREF(both);
+
+    return result;
+}
+
+
+/* The == and != operators. Two HyperLogLogs are equal if they were created with
+ * the same p, seed and fingerprints, and hold the same tokens or the same dense
+ * registers. The martingale estimates are not compared, as these depend on the
+ * order in which elements were added. */
+static PyObject* HyperLogLog_richcompare(PyObject* a, PyObject* b, int op)
+{
+    if ((op != Py_EQ && op != Py_NE) || !PyObject_TypeCheck(a, &HyperLogLogType) ||
+        !PyObject_TypeCheck(b, &HyperLogLogType)) {
+        Py_RETURN_NOTIMPLEMENTED;
+    }
+
+    HyperLogLog* x = (HyperLogLog*)a;
+    HyperLogLog* y = (HyperLogLog*)b;
+
+    if (flushBuffer(x) < 0 || flushBuffer(y) < 0) return NULL;
+
+    bool equal = x->p == y->p && x->seed == y->seed && x->isSparse == y->isSparse &&
+        x->fingerprintBits == y->fingerprintBits;
+
+    if (equal && x->isSparse) {
+        equal = x->sparseCount == y->sparseCount && (x->sparseCount == 0 ||
+            memcmp(x->sparseRegisters, y->sparseRegisters,
+                x->sparseCount*sizeof(SparseEntry)) == 0);
+    } else if (equal) {
+        equal = memcmp(x->registers, y->registers, denseSize(x) - 1) == 0;
+    }
+
+    return PyBool_FromLong(equal == (op == Py_EQ));
+}
+
+
+static PyObject* HyperLogLog_repr(HyperLogLog* self)
+{
+    const char* name = strrchr(Py_TYPE(self)->tp_name, '.');
+    name = name == NULL ? Py_TYPE(self)->tp_name : name + 1;
+
+    if (self->histogram == NULL) return PyUnicode_FromFormat("<%s, not initialized>", name);
+    if (flushBuffer(self) < 0) return NULL;
+
+    return PyUnicode_FromFormat("<%s p=%d seed=%llu%s %s cardinality=%llu>", name,
+        (int)self->p, (unsigned long long)self->seed,
+        self->fingerprintBits ? " fingerprints" : "", self->isSparse ? "sparse" : "dense",
+        (unsigned long long)roundEstimate(estimateSize(self)));
+}
+
+
+/* Gets the allocated memory in bytes, for sys.getsizeof(). */
+static PyObject* HyperLogLog_sizeof(HyperLogLog* self)
+{
+    uint64_t size = (uint64_t)Py_TYPE(self)->tp_basicsize;
+
+    if (self->histogram != NULL) size += 65*sizeof(uint64_t);
+    if (self->registers != NULL) size += denseSize(self);
+    if (self->sparseRegisters != NULL) size += self->sparseCapacity*sizeof(SparseEntry);
+    if (self->sparseBuffer != NULL) size += self->maxBufferSize*sizeof(SparseEntry);
+
+    return PyLong_FromUnsignedLongLong(size);
+}
+
+
 static double intersectRegisters(HyperLogLog* a, HyperLogLog* b, double sizeA, double sizeB);
 
 /* Estimates the intersection cardinality of two sparse HyperLogLogs. Uses
@@ -1975,6 +2076,22 @@ static PyObject* HyperLogLog_size(HyperLogLog* self)
 }
 
 
+PyDoc_STRVAR(HyperLogLog_doc,
+"HyperLogLog(p=12, seed=314, sparse=True, max_sparse_list_size=0,\n"
+"            max_sparse_buffer_size=0, fingerprints=False)\n--\n\n"
+"Estimates the number of different elements using 2^p registers.\n\n"
+"The error is about 1.04/sqrt(2^p), 1.6% for the default. The memory is 6 bits per\n"
+"register.\n\n"
+"p: 2 to 63\n"
+"seed: seed of the hash function, 0 to 2^64 - 1\n"
+"sparse: use a representation for few elements that is smaller and nearly exact\n"
+"max_sparse_list_size: only used to choose max_sparse_buffer_size if that is 0\n"
+"max_sparse_buffer_size: number of elements to buffer in sparse representation, or\n"
+"    0 to choose it from p\n"
+"fingerprints: store 6 more bits per register, for better estimates of small\n"
+"    intersections");
+
+
 static PyMemberDef HyperLogLog_members[] = {
     {NULL} /* Sentinel */
 };
@@ -1982,40 +2099,61 @@ static PyMemberDef HyperLogLog_members[] = {
 
 static PyMethodDef HyperLogLog_methods[] = {
     {"add", (PyCFunction)HyperLogLog_add, METH_O,
-     "Add an element."
+     PyDoc_STR("add($self, element, /)\n--\n\n"
+     "Add an element, which is a str or a bytes-like object.")
     },
     {"add_many", (PyCFunction)HyperLogLog_add_many, METH_O,
-     "Add every element of an iterable."
+     PyDoc_STR("add_many($self, elements, /)\n--\n\n"
+     "Add every element of an iterable. This is faster than add() in a loop.")
     },
     {"add_range", (PyCFunction)HyperLogLog_add_range, METH_VARARGS,
-     "Add a range of sequential integers [start, start+count) as 8-byte LE."
+     PyDoc_STR("add_range($self, start, count, /)\n--\n\n"
+     "Add the integers from start to start + count - 1. Each is hashed as 8 bytes\n"
+     "in little-endian order.")
     },
     {"cardinality", (PyCFunction)(void(*)(void))HyperLogLog_cardinality, METH_FASTCALL | METH_KEYWORDS,
-     "Get the cardinality estimate. method is 'default' or 'martingale'."
+     PyDoc_STR("cardinality($self, method='default')\n--\n\n"
+     "Estimate the number of different elements.\n\n"
+     "'martingale' has about 20% less error than 'default' if nothing was merged,\n"
+     "but depends on the order in which elements were added.")
     },
     {"merge", (PyCFunction)HyperLogLog_merge, METH_VARARGS,
-     "Merge another HyperLogLog."
+     PyDoc_STR("merge($self, other, /)\n--\n\n"
+     "Add all elements of another HyperLogLog. It must have the same seed, the\n"
+     "same or a larger p, and fingerprints if this one has them.")
     },
     {"reduce", (PyCFunction)(void(*)(void))HyperLogLog_reduce_p, METH_VARARGS | METH_KEYWORDS,
-     "Get a copy with 2^p registers, for a smaller p."
+     PyDoc_STR("reduce($self, p)\n--\n\n"
+     "Get a copy with 2^p registers. p can't be larger than it is now.")
+    },
+    {"union_cardinality", (PyCFunction)HyperLogLog_union_cardinality, METH_O,
+     PyDoc_STR("union_cardinality($self, other, /)\n--\n\n"
+     "Estimate the number of elements in either HyperLogLog. Same as\n"
+     "(self | other).cardinality().")
     },
     {"intersection_cardinality", (PyCFunction)(void(*)(void))HyperLogLog_intersection_cardinality, METH_VARARGS | METH_KEYWORDS,
-     "Estimate the intersection cardinality with another HyperLogLog. Nearly exact if both are sparse, otherwise the maximum of the joint likelihood of the registers. method is 'default' or 'martingale'."
+     PyDoc_STR("intersection_cardinality($self, other, method='default')\n--\n\n"
+     "Estimate the number of elements in both HyperLogLogs.\n\n"
+     "This is nearly exact if both are sparse. method is how their sizes are\n"
+     "estimated, see cardinality(). 'martingale' helps if they have most elements\n"
+     "in common. If they have few, use fingerprints=True in the constructor.")
     },
     {"hash", (PyCFunction)HyperLogLog_hash, METH_O,
-     "Get a MurmurHash64A hash."
+     PyDoc_STR("hash($self, element, /)\n--\n\n"
+     "Get the 64 bit MurmurHash64A hash of an element.")
     },
     {"seed", (PyCFunction)HyperLogLog_seed, METH_NOARGS,
-     "Get the hash function seed."
+     PyDoc_STR("seed($self, /)\n--\n\nGet the seed of the hash function.")
     },
     {"size", (PyCFunction)HyperLogLog_size, METH_NOARGS,
-     "Get the number of registers."
+     PyDoc_STR("size($self, /)\n--\n\nGet the number of registers, which is 2^p.")
     },
     {"get_register", (PyCFunction)HyperLogLog_get_register, METH_VARARGS,
-     "Get the value of a register."
+     PyDoc_STR("get_register($self, index, /)\n--\n\nGet the value of a register.")
     },
     {"registers", (PyCFunction)HyperLogLog_registers, METH_NOARGS,
-     "Get all register values as a bytes object."
+     PyDoc_STR("registers($self, /)\n--\n\n"
+     "Get the values of all registers as a bytes object with one byte for each.")
     },
     {"_histogram", (PyCFunction)HyperLogLog__histogram, METH_NOARGS,
      "Get a histogram of the register values."
@@ -2024,10 +2162,17 @@ static PyMethodDef HyperLogLog_methods[] = {
      "Get the values of internal attributes."
     },
     {"to_bytes", (PyCFunction)HyperLogLog_to_bytes, METH_NOARGS,
-     "Serialize to bytes. Use from_bytes() to restore it."
+     PyDoc_STR("to_bytes($self, /)\n--\n\n"
+     "Serialize to bytes, which from_bytes() can load. The README describes the\n"
+     "format.")
     },
     {"from_bytes", (PyCFunction)HyperLogLog_from_bytes, METH_O | METH_CLASS,
-     "Create a HyperLogLog from the result of to_bytes()."
+     PyDoc_STR("from_bytes($type, data, /)\n--\n\n"
+     "Create a HyperLogLog from the result of to_bytes(). Raises ValueError if it\n"
+     "is not valid.")
+    },
+    {"__sizeof__", (PyCFunction)HyperLogLog_sizeof, METH_NOARGS,
+     PyDoc_STR("__sizeof__($self, /)\n--\n\nGet the allocated memory in bytes.")
     },
     {"__reduce__", (PyCFunction)HyperLogLog_reduce, METH_NOARGS,
      "Serialization helper function for pickling."
@@ -2036,6 +2181,11 @@ static PyMethodDef HyperLogLog_methods[] = {
     "De-serialization helper function for pickling."
     },
     {NULL}  /* Sentinel */
+};
+
+
+static PyNumberMethods HyperLogLog_number = {
+    .nb_or = HyperLogLog_or,
 };
 
 
@@ -2049,21 +2199,21 @@ static PyTypeObject HyperLogLogType = {
     0,                                        /* tp_getattr */
     0,                                        /* tp_setattr */
     0,                                        /* tp_compare */
-    0,                                        /* tp_repr */
-    0,                                        /* tp_as_number */
+    (reprfunc)HyperLogLog_repr,               /* tp_repr */
+    &HyperLogLog_number,                      /* tp_as_number */
     0,                                        /* tp_as_sequence */
     0,                                        /* tp_as_mapping */
-    0,                                        /* tp_hash */
+    PyObject_HashNotImplemented,              /* tp_hash */
     0,                                        /* tp_call */
     0,                                        /* tp_str */
     0,                                        /* tp_getattro */
     0,                                        /* tp_setattro */
     0,                                        /* tp_as_buffer */
     Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, /* tp_flags */
-    "HyperLogLog object",                     /* tp_doc */
+    HyperLogLog_doc,                          /* tp_doc */
     0,                                        /* tp_traverse */
     0,                                        /* tp_clear */
-    0,                                        /* tp_richcompare */
+    HyperLogLog_richcompare,                  /* tp_richcompare */
     0,                                        /* tp_weaklistoffset */
     0,                                        /* tp_iter */
     0,                                        /* tp_iternext */
@@ -2083,7 +2233,7 @@ static PyTypeObject HyperLogLogType = {
 
 static PyModuleDef HyperLogLogmodule = {
     PyModuleDef_HEAD_INIT,
-    "HyperLogLog",
+    "HLL",
     "A space efficient cardinality estimator.",
     -1,
     NULL, NULL, NULL, NULL, NULL
@@ -2099,6 +2249,7 @@ PyInit_HLL(void)
 
     Py_INCREF(&HyperLogLogType);
     PyModule_AddObject(m, "HyperLogLog", (PyObject*)&HyperLogLogType);
+    PyModule_AddStringConstant(m, "__version__", HLL_VERSION);
 
     return m;
 }

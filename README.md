@@ -53,6 +53,9 @@ Changelog
   objects pickled in 4.0 can't be loaded in 3.x. A sparse `HyperLogLog` from
   3.x becomes dense when loaded, because it lacks the extra hash bits that
   sparse representation now stores. Its registers and estimate are the same.
+* HyperLogLogs are now compared by their contents, so two with the same elements
+  are equal. As usual for objects that can change, they are no longer hashable and
+  can't be in a `set` or be the keys of a `dict`.
 * Unpickling now validates the pickled state and raises `ValueError` or
   `TypeError` if it does not describe a valid `HyperLogLog`.
 * Estimates of sparse HyperLogLogs differ from 3.x (see below). Merging a dense
@@ -84,6 +87,10 @@ Changelog
 * HyperLogLogs with different `p` can be combined. `merge()` accepts one with a
   larger `p`, `intersection_cardinality()` accepts any, and `reduce(p)` gives a
   copy with a smaller `p`.
+* Added `A | B` and `union_cardinality()` for unions without changing either
+  HyperLogLog.
+* Added `HLL.__version__`, type hints, help texts with signatures and a readable
+  `repr()`. `sys.getsizeof()` now includes the registers.
 * Added `add_many(iterable)` for adding every element of an iterable in one
   call. This is about twice as fast as calling `add()` in a loop on a list.
 * `add()` and `hash()` now also accept `bytearray`, `memoryview` and other
@@ -308,6 +315,29 @@ of their respective registers:
 2
 ```
 
+To get the union without changing either one, use `A | B` for a new `HyperLogLog`
+or `union_cardinality()` for just the estimate:
+```
+>>> A = HyperLogLog(p=12)
+>>> B = HyperLogLog(p=12)
+>>> A.add_many(['one', 'two'])
+>>> B.add_many(['two', 'three'])
+>>> A | B
+<HyperLogLog p=12 seed=314 sparse cardinality=3>
+>>> A.union_cardinality(B)
+3
+```
+
+Two `HyperLogLog` objects are equal if they have the same `p`, seed and
+fingerprint setting, the same representation (see below) and the same contents.
+This is the case if the same elements were added with the same settings, in any
+order. Different elements can also give equal objects, though that is unlikely.
+Because they can change they are not hashable, so they can't be in a `set` or be
+the keys of a `dict`.
+
+`sys.getsizeof()` returns the memory that a `HyperLogLog` uses. Type hints are
+included in the package.
+
 Different values of p
 ---------------------
 
@@ -328,8 +358,8 @@ smaller one. A larger one can be merged into a smaller one:
 ```
 
 The other way around raises `ValueError`, because `A` would lose accuracy for good.
-Reduce it first if that is intended. `intersection_cardinality()` accepts them in
-either order. If both are sparse the estimate is nearly exact for any `p`.
+Reduce it first if that is intended. `A | B`, `union_cardinality()` and
+`intersection_cardinality()` don't change either one and accept them in any order. If both are sparse the estimate is nearly exact for any `p`.
 
 With fingerprints (see below), a few percent of the fingerprints can differ from
 those of a smaller `HyperLogLog`. This only happens if the larger one is dense and

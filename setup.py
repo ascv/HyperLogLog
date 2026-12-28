@@ -20,6 +20,8 @@ setup(
     maintainer='Joshua Andersen',
     url='https://github.com/ascv/HyperLogLog',
     ext_modules=[module],
+    packages=['HLL-stubs'],  # type hints for the module, see PEP 561
+    package_data={'HLL-stubs': ['__init__.pyi']},
     zip_safe=False,
     python_requires='>=3.9',
     keywords=[

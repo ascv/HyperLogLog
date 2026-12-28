@@ -1,3 +1,6 @@
+import ast
+import copy
+import inspect
 import math
 import os
 import pickle
@@ -6,6 +9,8 @@ import struct
 import subprocess
 import sys
 import unittest
+
+import HLL
 
 from HLL import HyperLogLog
 from random import randint
@@ -288,6 +293,8 @@ class TestInitialization(unittest.TestCase):
                      lambda h: h._histogram(), lambda h: h.__reduce__(),
                      lambda h: h.__setstate__(other.__reduce__()[2]),
                      lambda h: h.to_bytes(), lambda h: h.reduce(2),
+                     lambda h: h == h, lambda h: other != h, lambda h: other | h,
+                     lambda h: h | other, lambda h: h.union_cardinality(other),
                      lambda h: h.merge(HyperLogLog.__new__(HyperLogLog)),
                      lambda h: h.intersection_cardinality(h)):
             hll = HyperLogLog.__new__(HyperLogLog)
@@ -1555,6 +1562,176 @@ class TestDifferentPrecision(unittest.TestCase):
         self.assertEqual(a.cardinality(), 100)
         self.assertEqual(a.intersection_cardinality(b), 100)
         self.assertIs(type(a.reduce(8)), HyperLogLog)
+
+
+class TestUnion(unittest.TestCase):
+
+    def make(self, p, start, count, **kwargs):
+        hll = HyperLogLog(p=p, **kwargs)
+        hll.add_range(start, count)
+        return hll
+
+    def test_same_as_merge(self):
+        for fingerprints in (True, False):
+            for n, m in ((0, 0), (0, 100), (300, 300), (300, 20000), (20000, 300), (9000, 9000)):
+                for p, q in ((10, 10), (12, 10), (10, 12)):
+                    with self.subTest(n=n, m=m, p=p, q=q, fingerprints=fingerprints):
+                        a = self.make(p, 0, n, fingerprints=fingerprints)
+                        b = self.make(q, n//2, m, fingerprints=fingerprints)
+                        before = a.to_bytes(), b.to_bytes()
+                        expected = a.reduce(10)
+                        expected.merge(b)
+                        for x, y in ((a, b), (b, a)):
+                            union = x | y
+                            self.assertEqual(union, expected)
+                            self.assertEqual(union.cardinality(), expected.cardinality())
+                            self.assertEqual(x.union_cardinality(y), expected.cardinality())
+                        self.assertEqual((a.to_bytes(), b.to_bytes()), before)
+
+    def test_with_itself(self):
+        for n in (100, 50000):
+            hll = self.make(12, 0, n)
+            union = hll | hll
+            self.assertEqual(union, hll)
+            self.assertIsNot(union, hll)
+            self.assertEqual(hll.union_cardinality(hll), hll.cardinality())
+
+    def test_in_place_operator_makes_a_new_object(self):
+        a, b = self.make(12, 0, 100), self.make(12, 100, 100)
+        original = a
+        a |= b
+        self.assertEqual((a.cardinality(), original.cardinality()), (200, 100))
+
+    def test_arguments(self):
+        hll = HyperLogLog()
+        for other in (5, 'x', None, {1}):
+            with self.assertRaises(TypeError):
+                hll | other
+            with self.assertRaises(TypeError):
+                other | hll
+            with self.assertRaises(TypeError):
+                hll.union_cardinality(other)
+        for other in (HyperLogLog(seed=1), HyperLogLog(fingerprints=True)):
+            with self.assertRaises(ValueError):
+                hll | other
+            with self.assertRaises(ValueError):
+                hll.union_cardinality(other)
+
+
+class TestEquality(unittest.TestCase):
+
+    def test_same_elements(self):
+        for count in (0, 1, 100, 5000):
+            for kwargs in ({}, {'sparse': False}, {'fingerprints': True}):
+                with self.subTest(count=count, **kwargs):
+                    items = [str(i) for i in range(count)]
+                    a, b, c = (HyperLogLog(p=10, **kwargs) for _ in range(3))
+                    a.add_many(items)
+                    b.add_many(reversed(items + items))
+                    c.add_many(items[::2])
+                    rest = HyperLogLog(p=10, **kwargs)
+                    rest.add_many(items[1::2])
+                    c.merge(rest)
+                    for other in (a, b, c, copy.copy(a), HyperLogLog.from_bytes(a.to_bytes())):
+                        self.assertTrue(a == other)
+                        self.assertFalse(a != other)
+                    b.add_many(['x%d' % i for i in range(100)])
+                    self.assertFalse(a == b)
+                    self.assertTrue(a != b)
+
+    def test_different_parameters(self):
+        hll = HyperLogLog(p=10)
+        for kwargs in ({'p': 11}, {'p': 10, 'seed': 1}, {'p': 10, 'fingerprints': True},
+                       {'p': 10, 'sparse': False}):
+            self.assertNotEqual(hll, HyperLogLog(**kwargs))
+
+    def test_one_register_or_fingerprint_differs(self):
+        for fingerprints in (0, 6):
+            for index in range(8):
+                size = 12 if fingerprints else 6
+                values = [[1 << fingerprints]*8 for _ in range(2)]
+                values[1][index] += 1
+                a, b = (HyperLogLog.from_bytes(serialize(
+                    3, int(''.join(format(x, '0%db' % (6 + fingerprints)) for x in v), 2)
+                    .to_bytes(size, 'big'), sparse=False, fingerprints=fingerprints))
+                    for v in values)
+                self.assertNotEqual(a, b)
+                self.assertEqual(a, a.reduce(3))
+
+    def test_other_types(self):
+        hll = HyperLogLog()
+        self.assertFalse(hll == 5)
+        self.assertTrue(hll != None)  # noqa: E711
+        with self.assertRaises(TypeError):
+            hll < hll
+
+        class Sub(HyperLogLog):
+            pass
+
+        self.assertEqual(Sub(), hll)
+
+    def test_not_hashable(self):
+        with self.assertRaises(TypeError):
+            hash(HyperLogLog())
+
+
+class TestInspection(unittest.TestCase):
+
+    def test_repr(self):
+        class Sub(HyperLogLog):
+            pass
+
+        hll = Sub(p=10, seed=5)
+        hll.add_range(0, 100)
+        self.assertEqual(repr(hll), '<Sub p=10 seed=5 sparse cardinality=100>')
+        hll = HyperLogLog(p=4, seed=2**64 - 1, sparse=False, fingerprints=True)
+        self.assertEqual(repr(hll), '<HyperLogLog p=4 seed=18446744073709551615 '
+                                    'fingerprints dense cardinality=0>')
+        self.assertEqual(repr(HyperLogLog.__new__(HyperLogLog)),
+                         '<HyperLogLog, not initialized>')
+
+    def test_getsizeof(self):
+        def size(**kwargs):
+            return sys.getsizeof(HyperLogLog(**kwargs))
+
+        base = size(p=2, sparse=False) - 4
+        self.assertEqual(size(p=16, sparse=False), base + 49153)
+        self.assertEqual(size(p=16, sparse=False, fingerprints=True), base + 98305)
+        self.assertEqual(size(max_sparse_buffer_size=1000), base + 4000)
+
+        hll = HyperLogLog(p=16, max_sparse_buffer_size=1000)
+        hll.add_range(0, 2000)
+        hll.cardinality()
+        self.assertEqual(sys.getsizeof(hll),
+                         base + 4000 + 4*hll._get_meta()['sparse_capacity'])
+        self.assertGreater(sys.getsizeof(HyperLogLog.__new__(HyperLogLog)), 0)
+
+    def test_version(self):
+        self.assertEqual(HLL.__name__, 'HLL')
+        self.assertEqual(HLL.__version__, HyperLogLog()._get_meta()['hll_version'])
+
+    def test_every_method_has_help(self):
+        for name, method in vars(HyperLogLog).items():
+            if not name.startswith('_'):
+                self.assertTrue(getattr(HyperLogLog, name).__doc__, name)
+
+    def test_type_hints_match(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'HLL-stubs', '__init__.pyi')
+        if not os.path.exists(path):
+            self.skipTest('the type hints are not next to the tests')
+        with open(path) as f:
+            tree = ast.parse(f.read())
+        cls, = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+        hints = {node.name: node for node in cls.body if isinstance(node, ast.FunctionDef)}
+        public = {name for name in vars(HyperLogLog) if not name.startswith('_')}
+        self.assertEqual({name for name in hints if not name.startswith('_')}, public)
+        for name in public | {'__init__'}:
+            method = HyperLogLog if name == '__init__' else getattr(HyperLogLog, name)
+            args = hints[name].args
+            expected = [a.arg for a in args.posonlyargs + args.args]
+            if name in ('__init__', 'from_bytes'):
+                del expected[0]
+            self.assertEqual(list(inspect.signature(method).parameters), expected, name)
 
 
 class TestFingerprints(unittest.TestCase):
