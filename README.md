@@ -81,6 +81,9 @@ Changelog
   is large.
 * Added `to_bytes()` and `from_bytes()` for storing a HyperLogLog in a documented
   format that doesn't depend on Python and that is safe to load.
+* HyperLogLogs with different `p` can be combined. `merge()` accepts one with a
+  larger `p`, `intersection_cardinality()` accepts any, and `reduce(p)` gives a
+  copy with a smaller `p`.
 * Added `add_many(iterable)` for adding every element of an iterable in one
   call. This is about twice as fast as calling `add()` in a loop on a list.
 * `add()` and `hash()` now also accept `bytearray`, `memoryview` and other
@@ -272,8 +275,8 @@ seed to this hash function can be set in the `HyperLogLog` constructor:
 ```
 
 A seed is an integer from 0 to 2^64 - 1. HyperLogLogs can only be merged or
-intersected if they have the same seed and the same number of registers, and if
-both or neither have fingerprints (see below).
+intersected if they have the same seed, and if both or neither have fingerprints
+(see below). They can have different values of `p`, also see below.
 
 The hash function can also be called directly:
 ```
@@ -305,14 +308,41 @@ of their respective registers:
 2
 ```
 
+Different values of p
+---------------------
+
+A `HyperLogLog` can be reduced to a smaller `p`. This gives the same registers as
+if the elements had been added to a smaller one:
+```
+>>> A = HyperLogLog(p=14)
+>>> A.add_range(0, 100000)
+>>> B = A.reduce(12)
+>>> B.size()
+4096
+```
+
+So HyperLogLogs with a different `p` can be combined, with the accuracy of the
+smaller one. A larger one can be merged into a smaller one:
+```
+>>> B.merge(A)
+```
+
+The other way around raises `ValueError`, because `A` would lose accuracy for good.
+Reduce it first if that is intended. `intersection_cardinality()` accepts them in
+either order. If both are sparse the estimate is nearly exact for any `p`.
+
+With fingerprints (see below), a few percent of the fingerprints can differ from
+those of a smaller `HyperLogLog`. This only happens if the larger one is dense and
+has about 0.4 to 4 elements per register. If the sets are nearly the same, the
+intersection is then estimated up to about 3% too low. The effect on small
+intersections is negligible.
+
 Intersection cardinality
 ------------------------
 
 The intersection cardinality of two `HyperLogLog` objects can be estimated.
 This finds the intersection size for which the registers of both are most
-likely (joint maximum likelihood estimation [2]).
-
-Note that both objects must have the same `p` value:
+likely (joint maximum likelihood estimation [2]):
 ```
 >>> A = HyperLogLog(p=12)
 >>> B = HyperLogLog(p=12)

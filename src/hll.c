@@ -303,24 +303,32 @@ static int mergeTokens(HyperLogLog* self, const SparseEntry* tokens, uint64_t co
 }
 
 
-/* Gets the register index and value that a token stands for. */
-static inline void tokenRegister(HyperLogLog* self, SparseEntry token,
+/* Gets the value of an element after the last restBits bits of its index become
+ * part of the hash bits that determine the rank. value must not be 0. */
+static inline uint64_t shortenIndex(HyperLogLog* self, uint64_t index,
+    uint64_t value, unsigned restBits)
+{
+    uint64_t rest = index & ((1ULL << restBits) - 1);
+
+    if (rest == 0) return value + ((uint64_t)restBits << self->fingerprintBits);
+
+    uint64_t rank = clz(rest) - (64 - restBits) + 1;
+
+    return rank << self->fingerprintBits |
+        (value & ((1UL << self->fingerprintBits) - 1));
+}
+
+
+/* Gets the register index and value that a token stands for, for 2^p registers. */
+static inline void tokenRegister(HyperLogLog* self, SparseEntry token, unsigned p,
     uint64_t* index, uint64_t* value)
 {
-    unsigned restBits = self->tokenBits - self->p;
+    unsigned restBits = self->tokenBits - p;
     uint64_t tokenIndex = token >> self->valueBits;
-    uint64_t rest = tokenIndex & ((1UL << restBits) - 1);
 
     *index = tokenIndex >> restBits;
-    *value = token & ((1UL << self->valueBits) - 1);
-
-    if (rest != 0) {
-        uint64_t rank = clz(rest) - (64 - restBits) + 1;
-        *value = rank << self->fingerprintBits |
-            (*value & ((1UL << self->fingerprintBits) - 1));
-    } else {
-        *value += (uint64_t)restBits << self->fingerprintBits;
-    }
+    *value = shortenIndex(self, tokenIndex,
+        token & ((1UL << self->valueBits) - 1), restBits);
 }
 
 
@@ -334,7 +342,7 @@ static inline bool nextSparseRegister(HyperLogLog* self, uint64_t* pos,
 
     if (*pos >= self->sparseCount) return false;
 
-    tokenRegister(self, self->sparseRegisters[*pos], index, value);
+    tokenRegister(self, self->sparseRegisters[*pos], self->p, index, value);
 
     while (++*pos < self->sparseCount &&
            self->sparseRegisters[*pos] >> indexShift == *index) {
@@ -343,7 +351,7 @@ static inline bool nextSparseRegister(HyperLogLog* self, uint64_t* pos,
         if (self->fingerprintBits) {
             uint64_t otherIndex, other;
 
-            tokenRegister(self, self->sparseRegisters[*pos], &otherIndex, &other);
+            tokenRegister(self, self->sparseRegisters[*pos], self->p, &otherIndex, &other);
             if (other > *value) *value = other;
         }
     }
@@ -1221,15 +1229,20 @@ static int HyperLogLog_init(HyperLogLog* self, PyObject* args, PyObject* kwds)
 }
 
 
-/* Checks that two sketches can be combined. Registers are only comparable
- * when both sketches have the same size and hash elements the same way.
- * Returns 0 if they can, -1 if not (sets an exception). */
-static int checkCompatible(HyperLogLog* self, HyperLogLog* other)
+/* Checks that another object is a sketch that can be combined with this one,
+ * which needs both to hash elements the same way, and empties both buffers.
+ * They can have different sizes. Returns 0 on success, -1 on failure (sets an
+ * exception). */
+static int prepareOther(HyperLogLog* self, PyObject* object)
 {
-    if (other->size != self->size) {
-        PyErr_SetString(PyExc_ValueError, "Unequal sizes");
+    HyperLogLog* other = (HyperLogLog*)object;
+
+    if (!PyObject_TypeCheck(object, &HyperLogLogType)) {
+        PyErr_SetString(PyExc_TypeError, "Argument must be a HyperLogLog instance");
         return -1;
     }
+
+    if (checkInitialized(self) < 0 || checkInitialized(other) < 0) return -1;
 
     if (other->seed != self->seed) {
         PyErr_SetString(PyExc_ValueError, "Unequal seeds");
@@ -1241,22 +1254,85 @@ static int checkCompatible(HyperLogLog* self, HyperLogLog* other)
         return -1;
     }
 
-    return 0;
+    return flushBuffer(self) < 0 || flushBuffer(other) < 0 ? -1 : 0;
 }
 
 
-/* Merges the registers of another dense HyperLogLog. See updateDenseRegister()
- * for the arguments and return value. */
+/* Merges the registers of another dense HyperLogLog, which has at least as many.
+ * See updateDenseRegister() for the arguments and return value.
+ *
+ * If it has more, each register here covers several of the other one. They give
+ * the same ranks as if the elements had been added here. The fingerprints can be
+ * different: each of the other registers only has the fingerprint of the element
+ * with the highest rank, but if the additional index bits aren't all zero they
+ * determine the rank here, and then the largest fingerprint of all elements
+ * counts. This is rare once every register has seen a few elements. */
 static inline bool mergeDense(HyperLogLog* self, HyperLogLog* other, unsigned bits)
 {
+    unsigned shift = other->p - self->p;
     bool changed = false;
 
-    for (uint64_t index = 0; index < self->size; index++) {
-        changed |= updateDenseRegister(self, index,
-            getDenseRegister(index, bits, other->registers), bits);
+    if (shift == 0) {
+        for (uint64_t index = 0; index < self->size; index++) {
+            changed |= updateDenseRegister(self, index,
+                getDenseRegister(index, bits, other->registers), bits);
+        }
+
+        return changed;
+    }
+
+    for (uint64_t index = 0; index < other->size; index++) {
+        uint64_t value = getDenseRegister(index, bits, other->registers);
+
+        if (value != 0) {
+            changed |= updateDenseRegister(self, index >> shift,
+                shortenIndex(other, index, value, shift), bits);
+        }
     }
 
     return changed;
+}
+
+
+/* Merges another HyperLogLog that has at least as many registers. The buffers of
+ * both must be empty. Returns 0 on success, -1 on failure (sets an exception). */
+static int mergeSketch(HyperLogLog* self, HyperLogLog* other)
+{
+    if (self == other) return 0; /* Already contains itself */
+
+    if (self->isSparse && other->isSparse) {
+        self->isCached = 0;
+
+        /* Tokens don't depend on p */
+        if (mergeTokens(self, other->sparseRegisters, other->sparseCount) < 0) return -1;
+
+        return limitTokens(self);
+    }
+
+    /* Tokens can't be derived from dense registers */
+    if (self->isSparse && transformToDense(self) < 0) return -1;
+
+    bool changed = false;
+
+    if (other->isSparse) {
+        for (uint64_t i = 0; i < other->sparseCount; i++) {
+            uint64_t index, value;
+
+            tokenRegister(other, other->sparseRegisters[i], self->p, &index, &value);
+            changed |= updateDenseRegister(self, index, value, self->valueBits);
+        }
+    } else {
+        changed = self->fingerprintBits ?
+            mergeDense(self, other, RANK_BITS + FINGERPRINT_BITS) :
+            mergeDense(self, other, RANK_BITS);
+    }
+
+    if (changed) {
+        self->martingale = estimateFromRegisters(self);
+        self->changeSum = getChangeSum(self);
+    }
+
+    return 0;
 }
 
 
@@ -1264,57 +1340,83 @@ static inline bool mergeDense(HyperLogLog* self, HyperLogLog* other, unsigned bi
  * the other HyperLogLog are unaffected. */
 static PyObject* HyperLogLog_merge(HyperLogLog* self, PyObject* args)
 {
-    HyperLogLog* otherHLL;
+    PyObject* object;
 
-    if (!PyArg_ParseTuple(args, "O", &otherHLL)) return NULL;
+    if (!PyArg_ParseTuple(args, "O", &object)) return NULL;
+    if (prepareOther(self, object) < 0) return NULL;
 
-    if (!PyObject_TypeCheck((PyObject*)otherHLL, Py_TYPE(self))) {
-        PyErr_SetString(PyExc_TypeError, "Argument must be a HyperLogLog instance");
+    HyperLogLog* other = (HyperLogLog*)object;
+
+    /* This would need fewer registers from now on, which can't be undone. So
+     * don't do it without being asked to. */
+    if (other->p < self->p) {
+        PyErr_Format(PyExc_ValueError,
+            "Can't merge a HyperLogLog with p=%d into one with p=%d. "
+            "Use reduce(%d) on the latter first", (int)other->p, (int)self->p, (int)other->p);
         return NULL;
     }
 
-    if (checkCompatible(self, otherHLL) < 0) return NULL;
-
-    if (self == otherHLL) Py_RETURN_NONE; /* Already contains itself */
-
-    if (flushBuffer(self) < 0 || flushBuffer(otherHLL) < 0) return NULL;
-
-    if (self->isSparse && otherHLL->isSparse) {
-        self->isCached = 0;
-
-        if (mergeTokens(self, otherHLL->sparseRegisters, otherHLL->sparseCount) < 0 ||
-            limitTokens(self) < 0) {
-            return NULL;
-        }
-    } else {
-        /* Tokens can't be derived from dense registers */
-        if (self->isSparse && transformToDense(self) < 0) return NULL;
-
-        uint64_t pos = 0, index;
-        uint64_t value;
-        bool changed = false;
-
-        if (otherHLL->isSparse) {
-            while (nextSparseRegister(otherHLL, &pos, &index, &value)) {
-                changed |= updateDenseRegister(self, index, value, self->valueBits);
-            }
-        } else {
-            changed = self->fingerprintBits ?
-                mergeDense(self, otherHLL, RANK_BITS + FINGERPRINT_BITS) :
-                mergeDense(self, otherHLL, RANK_BITS);
-        }
-
-        if (changed) {
-            self->martingale = estimateFromRegisters(self);
-            self->changeSum = getChangeSum(self);
-        }
-    }
+    if (mergeSketch(self, other) < 0) return NULL;
 
     Py_RETURN_NONE;
 }
 
 
-static double intersectRegisters(HyperLogLog* a, HyperLogLog* b, bool useMartingale);
+/* Copies a HyperLogLog, with 2^p registers. p can't be larger than that of the
+ * original. The buffer must be empty. Returns a new reference, or NULL on failure
+ * (sets an exception). */
+static HyperLogLog* copySketch(HyperLogLog* self, unsigned p)
+{
+    HyperLogLog* copy = (HyperLogLog*)HyperLogLogType.tp_alloc(&HyperLogLogType, 0);
+    bool sameSize = p == self->p;
+
+    if (copy == NULL) return NULL;
+
+    if (initSketch(copy, p, self->seed, self->isSparse, self->fingerprintBits > 0,
+        sameSize ? self->maxListSize : 0, sameSize ? self->maxBufferSize : 0) < 0) {
+        goto error;
+    }
+
+    if (self->isSparse || !sameSize) {
+        if (mergeSketch(copy, self) < 0) goto error;
+    } else {
+        memcpy(copy->registers, self->registers, denseSize(self));
+        memcpy(copy->histogram, self->histogram, 65 * sizeof(uint64_t));
+        copy->changeSum = self->changeSum;
+    }
+
+    copy->added = self->added;
+
+    /* This estimate is still valid, and better than one from fewer registers */
+    if (!self->isSparse) copy->martingale = self->martingale;
+
+    return copy;
+
+error:
+    Py_DECREF(copy);
+    return NULL;
+}
+
+
+/* Gets a copy with fewer registers. */
+static PyObject* HyperLogLog_reduce_p(HyperLogLog* self, PyObject* args, PyObject* kwds)
+{
+    static char* kwlist[] = {"p", NULL};
+    int p;
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "i:reduce", kwlist, &p)) return NULL;
+    if (flushBuffer(self) < 0) return NULL;
+
+    if (p < 2 || p > self->p) {
+        PyErr_Format(PyExc_ValueError, "p must be between 2 and %d", (int)self->p);
+        return NULL;
+    }
+
+    return (PyObject*)copySketch(self, (unsigned)p);
+}
+
+
+static double intersectRegisters(HyperLogLog* a, HyperLogLog* b, double sizeA, double sizeB);
 
 /* Estimates the intersection cardinality of two sparse HyperLogLogs. Uses
  * |A| + |B| - |A or B|, where every term is estimated from a number of tokens
@@ -1348,28 +1450,41 @@ static PyObject* HyperLogLog_intersection_cardinality(HyperLogLog* self,
     PyObject* args, PyObject* kwds)
 {
     static char* kwlist[] = {"other", "method", NULL};
-    HyperLogLog* other;
+    PyObject* object;
     PyObject* method = NULL;
     int useMartingale = 0;
 
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|O:intersection_cardinality",
-        kwlist, &other, &method)) {
-        return NULL;
-    }
-
-    if (!PyObject_TypeCheck((PyObject*)other, Py_TYPE(self))) {
-        PyErr_SetString(PyExc_TypeError, "Argument must be a HyperLogLog instance");
+        kwlist, &object, &method)) {
         return NULL;
     }
 
     if (method != NULL && (useMartingale = parseMethodName(method)) < 0) return NULL;
 
-    if (checkCompatible(self, other) < 0) return NULL;
+    if (prepareOther(self, object) < 0) return NULL;
 
-    if (flushBuffer(self) < 0 || flushBuffer(other) < 0) return NULL;
+    HyperLogLog* other = (HyperLogLog*)object;
 
-    return Py_BuildValue("K", roundEstimate(self->isSparse && other->isSparse ?
-        intersectTokens(self, other) : intersectRegisters(self, other, useMartingale)));
+    if (self->isSparse && other->isSparse) {
+        return Py_BuildValue("K", roundEstimate(intersectTokens(self, other)));
+    }
+
+    /* The registers must have the same p, but use the better size estimates */
+    double sizeA = useMartingale && !self->isSparse ? self->martingale : estimateSize(self);
+    double sizeB = useMartingale && !other->isSparse ? other->martingale : estimateSize(other);
+    unsigned p = self->p < other->p ? self->p : other->p;
+    HyperLogLog* a = self->p > p ? copySketch(self, p) : (Py_INCREF(self), self);
+    HyperLogLog* b = other->p > p ? copySketch(other, p) : (Py_INCREF(other), other);
+    PyObject* result = NULL;
+
+    if (a != NULL && b != NULL) {
+        result = Py_BuildValue("K", roundEstimate(intersectRegisters(a, b, sizeA, sizeB)));
+    }
+
+    Py_XDECREF(a);
+    Py_XDECREF(b);
+
+    return result;
 }
 
 
@@ -1881,6 +1996,9 @@ static PyMethodDef HyperLogLog_methods[] = {
     {"merge", (PyCFunction)HyperLogLog_merge, METH_VARARGS,
      "Merge another HyperLogLog."
     },
+    {"reduce", (PyCFunction)(void(*)(void))HyperLogLog_reduce_p, METH_VARARGS | METH_KEYWORDS,
+     "Get a copy with 2^p registers, for a smaller p."
+    },
     {"intersection_cardinality", (PyCFunction)(void(*)(void))HyperLogLog_intersection_cardinality, METH_VARARGS | METH_KEYWORDS,
      "Estimate the intersection cardinality with another HyperLogLog. Nearly exact if both are sparse, otherwise the maximum of the joint likelihood of the registers. method is 'default' or 'martingale'."
     },
@@ -2137,6 +2255,8 @@ static void startReader(RegisterReader* reader, HyperLogLog* hll)
 {
     reader->hll = hll;
     reader->pos = 0;
+    reader->index = 0;
+    reader->value = 0;
     reader->hasNext = hll->isSparse &&
         nextSparseRegister(hll, &reader->pos, &reader->index, &reader->value);
 }
@@ -2222,9 +2342,9 @@ static double jointLogLikelihood(const JointHistogram* joint, const double* widt
 /* Estimates the intersection cardinality from the registers. The sizes of A
  * and B are kept at their own estimates and only the size of the intersection
  * is varied to maximize the joint likelihood. Varying all three has the same
- * error. The martingale estimates of the sizes can be used instead, which helps
- * if the intersection is large. The buffers must be empty. */
-static double intersectRegisters(HyperLogLog* a, HyperLogLog* b, bool useMartingale)
+ * error. Better estimates of the sizes help if the intersection is large. A and B
+ * must have the same number of registers and empty buffers. */
+static double intersectRegisters(HyperLogLog* a, HyperLogLog* b, double sizeA, double sizeB)
 {
     enum { STEPS = 24 };
     const double golden = 0.6180339887498949;
@@ -2233,8 +2353,6 @@ static double intersectRegisters(HyperLogLog* a, HyperLogLog* b, bool useMarting
     unsigned ranks = (unsigned)maxRank(a);
     double widths[65];
     double m = (double)a->size;
-    double sizeA = useMartingale && !a->isSparse ? a->martingale : estimateSize(a);
-    double sizeB = useMartingale && !b->isSparse ? b->martingale : estimateSize(b);
     double rateA = fmin(sizeA, maxSize)/m;
     double rateB = fmin(sizeB, maxSize)/m;
     double smaller = fmin(rateA, rateB);
