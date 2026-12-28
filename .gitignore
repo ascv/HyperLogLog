@@ -6,6 +6,8 @@ dist/
 
 # Research data
 research/data/
+docs/*.csv
+docs/*.npz
 
 # Virtual environments
 .venv/
