@@ -2,6 +2,7 @@ import math
 import os
 import pickle
 import random
+import struct
 import subprocess
 import sys
 import unittest
@@ -18,6 +19,17 @@ def legacy_state(hll, sparse):
     state = [int(sparse), 0, len(entries) if sparse else 0, 0, 0, 0, 0]
     state += [registers.count(value) for value in range(65)]
     return state + (entries if sparse else registers)
+
+
+def serialize(p, data=b'', seed=314, sparse=True, fingerprints=0, added=0, martingale=0.0):
+    """The format of to_bytes(), written according to its documentation."""
+    return struct.pack('<3sBBBBBQQdQ', b'HLL', 1, 0, p, sparse, fingerprints, seed, added,
+                       martingale, len(data)) + data
+
+
+def martingale_estimate(hll):
+    """The martingale estimate of a dense sketch before it is rounded."""
+    return struct.unpack_from('<d', hll.to_bytes(), 24)[0]
 
 
 class TestAdd(unittest.TestCase):
@@ -275,6 +287,7 @@ class TestInitialization(unittest.TestCase):
                      lambda h: h.registers(), lambda h: h.get_register(0),
                      lambda h: h._histogram(), lambda h: h.__reduce__(),
                      lambda h: h.__setstate__(other.__reduce__()[2]),
+                     lambda h: h.to_bytes(),
                      lambda h: h.merge(HyperLogLog.__new__(HyperLogLog)),
                      lambda h: h.intersection_cardinality(h)):
             hll = HyperLogLog.__new__(HyperLogLog)
@@ -764,7 +777,7 @@ class TestLegacyStateValidation(unittest.TestCase):
             self.assertEqual(target.cardinality(), hll.cardinality())
 
     def test_not_a_list(self):
-        self.assert_rejected(False, lambda d: tuple(d))
+        self.assert_rejected(False, lambda d: tuple(d), TypeError)
         self.assert_rejected(False, lambda d: 5, TypeError)
 
     def test_too_short(self):
@@ -863,7 +876,7 @@ class TestLegacyStateValidation(unittest.TestCase):
 
 
 class TestState(unittest.TestCase):
-    """The state format written since 4.0."""
+    """The format of to_bytes(), which is also used for pickles."""
 
     def make(self, sparse):
         hll = HyperLogLog(p=12, sparse=sparse)
@@ -891,67 +904,153 @@ class TestState(unittest.TestCase):
         # First 26 bits 1 and 0x2000003, first set bits after them 2 and 38
         for target in (1 << 38 | 1 << 36, 0x2000003 << 38 | 1):
             hll.add(murmur64a_preimage(target, 5))
-        cls, args, state = hll.__reduce__()
-        self.assertEqual((cls, args), (HyperLogLog, (8, 5, 1, 0, 0, 0)))
         tokens = (1 << 6 | 2).to_bytes(4, 'little') + (0x2000003 << 6 | 38).to_bytes(4, 'little')
-        self.assertEqual(state, (2, 2, 1, 0, tokens, 0.0))
+        self.assertEqual(hll.to_bytes(), serialize(8, tokens, seed=5, added=2))
+        self.assertEqual(hll.__reduce__(), (HyperLogLog, (8, 5), hll.to_bytes()))
 
         hll = HyperLogLog(p=2, sparse=False)
-        self.assertEqual(hll.__reduce__()[2], (2, 0, 0, 0, bytes(3), 0.0))
+        self.assertEqual(hll.to_bytes(), serialize(2, bytes(3), sparse=False))
+
+    def test_format_does_not_change(self):
+        # Stored sketches must stay readable. If this fails, FORMAT_VERSION must
+        # change and from_bytes() must still read these.
+        for kwargs, count, expected in (
+                (dict(p=12), 2,
+                 '484c4c01000c01003a0100000000000002000000000000000000000000000000'
+                 '0800000000000000423d798681acd7f9'),
+                (dict(p=2, seed=2**64 - 1, sparse=False), 100,
+                 '484c4c0100020000ffffffffffffffff6400000000000000493dc649f3055a40'
+                 '0300000000000000186246'),
+                (dict(p=12, fingerprints=True), 2,
+                 '484c4c01000c01063a0100000000000002000000000000000000000000000000'
+                 '0800000000000000403079865aa0d7f9'),
+                (dict(p=2, sparse=False, fingerprints=True), 100,
+                 '484c4c01000200063a0100000000000064000000000000000cc7c38896775e40'
+                 '060000000000000017015d14f1a5')):
+            with self.subTest(**kwargs):
+                hll = HyperLogLog(**kwargs)
+                hll.add_many(str(i) for i in range(count))
+                self.assertEqual(hll.to_bytes().hex(), expected)
+                restored = HyperLogLog.from_bytes(bytes.fromhex(expected))
+                self.assertEqual(restored.registers(), hll.registers())
+                self.assertEqual(restored.cardinality(), hll.cardinality())
+                self.assertEqual(restored.to_bytes(), hll.to_bytes())
 
     def test_invalid_states_are_rejected(self):
         def token(index, fsb):
             return (index << 6 | fsb).to_bytes(4, 'little')
 
         tokens = token(1, 1) + token(2, 39)
-        registers = bytes(3072)
-        cases = [
-            (True, (), ValueError),
-            (True, (1, 0, 1, tokens, 0.0), ValueError),
-            (True, (3, 0, 1, tokens, 0.0), ValueError),
-            (True, ('2', 0, 1, tokens, 0.0), TypeError),
-            (True, (2, 0, 1, 0, tokens), ValueError),
-            (True, (2, 0, 1, 0, tokens, 0.0, 0), ValueError),
-            (True, (2, -1, 1, 0, tokens, 0.0), OverflowError),
-            (True, (2, 0, 0, 0, registers, 0.0), ValueError),
-            (True, (2, 0, 1, 0, bytearray(tokens), 0.0), TypeError),
-            (True, (2, 0, 1, 0, tokens[:-1], 0.0), ValueError),
-            (True, (2, 0, 1, 0, token(2, 1) + token(1, 1), 0.0), ValueError),
-            (True, (2, 0, 1, 0, token(1, 1) + token(1, 2), 0.0), ValueError),
-            (True, (2, 0, 1, 0, token(1, 0), 0.0), ValueError),
-            (True, (2, 0, 1, 0, token(1, 40), 0.0), ValueError),
-            (False, (2, 0, 1, 0, tokens, 0.0), ValueError),
-            (False, (2, 0, 0, 0, registers[:-1], 0.0), ValueError),
-            (False, (2, 0, 0, 0, registers + b'\0', 0.0), ValueError),
-            (False, (2, 0, 0, 0, b'\xff' * 3072, 0.0), ValueError),
-            (False, (2, 0, 0, 0, registers, -1.0), ValueError),
-            (False, (2, 0, 0, 0, registers, float('nan')), ValueError),
-            (False, (2, 0, 0, 0, registers, '1'), TypeError),
-            (False, 5, TypeError),
-        ]
+        good = serialize(12, tokens)
+        dense = serialize(12, bytes(3072), sparse=False)
 
-        for sparse, state, error in cases:
-            with self.subTest(sparse=sparse, state=str(state)[:60]):
-                hll = HyperLogLog(p=12, sparse=sparse)
-                hll.add_many(['a', 'b'])
-                before = hll.registers(), hll._histogram(), hll.cardinality()
-                with self.assertRaises(error):
-                    hll.__setstate__(state)
-                self.assertEqual(
-                    (hll.registers(), hll._histogram(), hll.cardinality()), before)
-                hll.add('c')
-                self.assertEqual(hll.cardinality(), 3)
+        def patch(data, offset, value):
+            return data[:offset] + bytes([value]) + data[offset + 1:]
 
-    def test_valid_edge_states(self):
-        hll = HyperLogLog(p=12)
-        hll.__setstate__((2, 0, 1, 0, (1 << 6 | 1).to_bytes(4, 'little')
-                                   + (2 << 6 | 39).to_bytes(4, 'little'), 0.0))
-        self.assertEqual(hll.cardinality(), 2)
+        self.assertEqual(HyperLogLog.from_bytes(good).cardinality(), 2)
+        self.assertEqual(HyperLogLog.from_bytes(dense).cardinality(), 0)
+
+        cases = [good[:n] for n in range(len(good))]
+        cases += [good + b'\0', good + tokens, dense[:-1], dense + b'\0', b'x'*100]
+        cases += [patch(good, 0, 0), patch(good, 3, 0), patch(good, 3, 2)]
+        for data in (good, dense):
+            cases += [patch(data, 4, 1), patch(data, 5, 1), patch(data, 5, 0),
+                      patch(data, 5, 64), patch(data, 5, 255), patch(data, 6, 2),
+                      patch(data, 7, 1), patch(data, 7, 5), patch(data, 7, 7),
+                      patch(data, 7, 255), patch(data, 39, 255)]
+        cases += [patch(good, 5, 27), patch(good, 6, 0), patch(dense, 6, 1),
+                  patch(dense, 7, 6), patch(dense, 5, 11), patch(dense, 5, 13),
+                  patch(dense, 5, 63),
+                  serialize(12, token(2, 1) + token(1, 1)),
+                  serialize(12, token(1, 1) + token(1, 2)),
+                  serialize(12, token(1, 0)),
+                  serialize(12, token(1, 40)),
+                  serialize(12, tokens, martingale=1.0),
+                  serialize(12, b'\xff'*3072, sparse=False),
+                  serialize(12, bytes(3072), sparse=False, martingale=-1.0),
+                  serialize(12, bytes(3072), sparse=False, martingale=float('nan'))]
+
+        for data in cases:
+            for sparse in (True, False):
+                with self.subTest(sparse=sparse, data=data[:60], length=len(data)):
+                    hll = HyperLogLog(p=11, seed=7, sparse=sparse)
+                    hll.add_many(['a', 'b'])
+                    before = hll.to_bytes()
+                    with self.assertRaises(ValueError):
+                        hll.__setstate__(data)
+                    with self.assertRaises(ValueError):
+                        HyperLogLog.from_bytes(data)
+                    self.assertEqual(hll.to_bytes(), before)
+                    hll.add('c')
+                    self.assertEqual(hll.cardinality(), 3)
+
+    def test_random_bytes(self):
+        # Must either be rejected or give a sketch that works
+        rnd = random.Random(1)
+        accepted = 0
+        for i in range(20000):
+            source = HyperLogLog(p=rnd.randint(2, 6), sparse=rnd.random() < 0.5,
+                                 fingerprints=rnd.random() < 0.5)
+            source.add_range(0, rnd.randint(0, 30))
+            data = bytearray(source.to_bytes())
+            for _ in range(rnd.randint(1, 3)):
+                data[rnd.randrange(3, len(data))] = rnd.randrange(256)
+            try:
+                hll = HyperLogLog.from_bytes(data)
+            except ValueError:
+                continue
+            accepted += 1
+            hll.add_range(100, 30)
+            hll.cardinality()
+            hll.merge(HyperLogLog.from_bytes(hll.to_bytes()))
+            self.assertEqual(sum(hll._histogram()), hll.size())
+            self.assertEqual([hll.registers().count(i) for i in range(65)], hll._histogram())
+        self.assertGreater(accepted, 1000)
+
+    def test_from_bytes_arguments(self):
+        hll = HyperLogLog(p=4, seed=9)
+        hll.add('x')
+        data = hll.to_bytes()
+        for view in (bytearray(data), memoryview(data)):
+            self.assertEqual(HyperLogLog.from_bytes(view).to_bytes(), data)
+        for value in ('x', None, 5, [1]):
+            with self.assertRaises(TypeError):
+                HyperLogLog.from_bytes(value)
+
+    def test_subclass(self):
+        class Named(HyperLogLog):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.name = 'x'
+
+        class Other(HyperLogLog):
+            def __new__(cls, *args):
+                return 5
+
+        hll = Named(5, 6)
+        hll.add('a')
+        for restored in (Named.from_bytes(hll.to_bytes()), hll.from_bytes(hll.to_bytes())):
+            self.assertIs(type(restored), Named)
+            self.assertEqual((restored.name, restored.to_bytes()), ('x', hll.to_bytes()))
+        with self.assertRaises(TypeError):
+            Other.from_bytes(hll.to_bytes())
+
+    def test_state_replaces_everything(self):
+        source = HyperLogLog(p=9, seed=77, fingerprints=True)
+        for n in (10, 5000):
+            source.add_range(0, n)
+            for kwargs in (dict(p=4), dict(p=14, sparse=False)):
+                hll = HyperLogLog(**kwargs)
+                hll.add_range(0, 1000)
+                hll.__setstate__(source.to_bytes())
+                self.assertEqual(hll.to_bytes(), source.to_bytes())
+                self.assertEqual((hll.size(), hll.seed()), (512, 77))
+                hll.add_range(5000, 5000)
+                self.assertAlmostEqual(hll.cardinality(), 5000 + n, delta=1500)
 
     def test_too_many_tokens_become_dense(self):
         tokens = b''.join((i << 6 | 1).to_bytes(4, 'little') for i in range(5000))
-        hll = HyperLogLog(p=12)
-        hll.__setstate__((2, 0, 1, 0, tokens, 0.0))
+        hll = HyperLogLog.from_bytes(serialize(12, tokens))
         self.assertFalse(hll._get_meta()['is_sparse'])
         self.assertEqual(sum(hll._histogram()), hll.size())
 
@@ -1178,12 +1277,10 @@ class TestJointLikelihood(unittest.TestCase):
 
     def from_registers(self, p, values):
         """A dense sketch with the given register values."""
-        hll = HyperLogLog(p=p, sparse=False)
         bits = ''.join(format(value, '06b') for value in values)
         data = int(bits, 2) << (-len(bits) % 8)
-        state = list(hll.__reduce__()[2])
-        state[4] = data.to_bytes((len(bits) + 7)//8, 'big')
-        hll.__setstate__(tuple(state))
+        hll = HyperLogLog.from_bytes(serialize(
+            p, data.to_bytes((len(bits) + 7)//8, 'big'), sparse=False))
         self.assertEqual(list(hll.registers()), list(values))
         return hll
 
@@ -1290,8 +1387,9 @@ class TestMartingaleIntersection(unittest.TestCase):
         for x in (0.0, 5e-324, 1e-300, 1e300, float('inf')):
             for y in (0.0, 5e-324, 1000.0, float('inf')):
                 a, b = self.pair(4, 1000, 1000, 500, sparse=False)
-                a.__setstate__(a.__reduce__()[2][:5] + (x,))
-                b.__setstate__(b.__reduce__()[2][:5] + (y,))
+                a, b = (HyperLogLog.from_bytes(
+                    hll.to_bytes()[:24] + struct.pack('<d', z) + hll.to_bytes()[32:])
+                    for hll, z in ((a, x), (b, y)))
                 result = a.intersection_cardinality(b, 'martingale')
                 self.assertEqual(result, b.intersection_cardinality(a, 'martingale'))
                 self.assertLessEqual(result, min(x, y) + 1)
@@ -1311,7 +1409,7 @@ class TestFingerprints(unittest.TestCase):
         dense = HyperLogLog(p=hll.size().bit_length() - 1, seed=hll.seed(),
                             sparse=False, fingerprints=True)
         dense.merge(hll)
-        data = dense.__reduce__()[2][4]
+        data = dense.to_bytes()[40:]
         bits = int.from_bytes(data, 'big')
         size = hll.size()
         values = [bits >> 12*(size - 1 - i) & 4095 for i in range(size)]
@@ -1365,7 +1463,7 @@ class TestFingerprints(unittest.TestCase):
             whole.add_range(n, n//5 + 1)
             merged.add_range(0, n + n//5 + 1)
             with self.subTest(n=n):
-                self.assertEqual(merged.__reduce__()[2][4], whole.__reduce__()[2][4])
+                self.assertEqual(merged.to_bytes()[40:], whole.to_bytes()[40:])
                 self.assertEqual(merged.cardinality(), whole.cardinality())
 
     def test_switches_to_dense_after_twice_as_many_elements(self):
@@ -1440,41 +1538,32 @@ class TestFingerprints(unittest.TestCase):
         for sparse in (True, False):
             hll = HyperLogLog(p=4, sparse=sparse, fingerprints=True)
             hll.add('x')
-            _, args, state = hll.__reduce__()
-            self.assertEqual((args[5], state[3]), (6, 6))
+            data = hll.to_bytes()
+            self.assertEqual(data[7], 6)
             for bits in (0, 1, 5, 7, 10):
-                with self.assertRaises(ValueError):
-                    hll.__setstate__(state[:3] + (bits,) + state[4:])
-
-    def test_rejects_state_of_the_other_kind(self):
-        for sparse in (True, False):
-            hll = HyperLogLog(p=4, sparse=sparse, fingerprints=True)
-            plain = HyperLogLog(p=4, sparse=sparse)
-            hll.add('x')
-            plain.add('x')
-            for a, b in ((hll, plain), (plain, hll)):
-                with self.assertRaises(ValueError):
-                    a.__setstate__(b.__reduce__()[2])
+                if bits or not sparse:  # The tokens could be of either kind
+                    with self.assertRaises(ValueError):
+                        hll.__setstate__(data[:7] + bytes([bits]) + data[8:])
 
     def test_rejects_invalid_states(self):
         def token(index, rank, fingerprint):
             return (index << 12 | rank << 6 | fingerprint).to_bytes(4, 'little')
 
         hll = HyperLogLog(p=4, fingerprints=True)
-        hll.__setstate__((2, 2, 1, 6, token(5, 1, 0) + token(5, 1, 1), 0.0))
+        hll.__setstate__(serialize(4, token(5, 1, 0) + token(5, 1, 1), fingerprints=6))
         self.assertEqual(hll.cardinality(), 2)
         for data in (token(5, 0, 1), token(5, 46, 0), token(5, 1, 1)*2,
                      token(5, 1, 1) + token(5, 1, 0), b'123'):
             with self.assertRaises(ValueError):
-                hll.__setstate__((2, 2, 1, 6, data, 0.0))
+                hll.__setstate__(serialize(4, data, fingerprints=6))
 
         dense = HyperLogLog(p=2, sparse=False, fingerprints=True)
         for value in (1, 63, 64 << 6 | 1):  # A fingerprint without a rank
             data = (value & 4095).to_bytes(6, 'big')
             with self.assertRaises(ValueError):
-                dense.__setstate__((2, 1, 0, 6, data, 0.0))
+                dense.__setstate__(serialize(2, data, sparse=False, fingerprints=6))
         with self.assertRaises(ValueError):
-            dense.__setstate__((2, 1, 0, 6, bytes(3), 0.0))  # 6 bit registers
+            dense.__setstate__(serialize(2, bytes(3), sparse=False, fingerprints=6))  # 6 bit registers
         with self.assertRaises(ValueError):
             dense.__setstate__([0, 0, 0] + [0]*69 + [0]*4)  # From 3.x
 
@@ -1502,9 +1591,9 @@ class TestMartingale(unittest.TestCase):
                 values = [str(i) for i in range(n)]
                 hll = HyperLogLog(p=p, sparse=False)
                 hll.add_many(values + values)  # duplicates do not count
-                state = hll.__reduce__()[2]
-                self.assertAlmostEqual(state[5] / self.reference(p, values), 1, places=12)
-                self.assertEqual(hll.cardinality(method='martingale'), round(state[5]))
+                estimate = martingale_estimate(hll)
+                self.assertAlmostEqual(estimate / self.reference(p, values), 1, places=12)
+                self.assertEqual(hll.cardinality(method='martingale'), round(estimate))
 
     def test_saturated_registers(self):
         # The change probability gets as small as 2^-62 / 4 here
@@ -1514,7 +1603,7 @@ class TestMartingale(unittest.TestCase):
         for i, value in enumerate(values, 1):
             hll.add(value)
             self.assertAlmostEqual(
-                hll.__reduce__()[2][5] / self.reference(2, values[:i]), 1, places=12)
+                martingale_estimate(hll) / self.reference(2, values[:i]), 1, places=12)
         hll.cardinality()
         hll.cardinality('martingale')
         self.assertEqual(pickle.loads(pickle.dumps(hll)).registers(), hll.registers())
