@@ -385,8 +385,7 @@ percentage of the union:
 
 *Root mean square error of `intersection_cardinality()` over 1,000 simulated pairs
 per point, for a union of 1,000,000 elements in dense representation. Bars are 95%
-bootstrap confidence intervals, mostly smaller than the markers. The results are in
-`docs/intersection_error.csv` and can be reproduced with
+bootstrap confidence intervals, mostly smaller than the markers. Made with
 `docs/intersection_error.py`.*
 
 To choose `p`, take the smallest overlap that matters and find a row that reaches
