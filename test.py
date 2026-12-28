@@ -287,14 +287,15 @@ class TestInitialization(unittest.TestCase):
                      lambda h: h.registers(), lambda h: h.get_register(0),
                      lambda h: h._histogram(), lambda h: h.__reduce__(),
                      lambda h: h.__setstate__(other.__reduce__()[2]),
-                     lambda h: h.to_bytes(),
+                     lambda h: h.to_bytes(), lambda h: h.reduce(2),
                      lambda h: h.merge(HyperLogLog.__new__(HyperLogLog)),
                      lambda h: h.intersection_cardinality(h)):
             hll = HyperLogLog.__new__(HyperLogLog)
             with self.assertRaises(RuntimeError):
                 call(hll)
-        with self.assertRaises(ValueError):
-            other.merge(HyperLogLog.__new__(HyperLogLog))
+        for method in (other.merge, other.intersection_cardinality):
+            with self.assertRaises(RuntimeError):
+                method(HyperLogLog.__new__(HyperLogLog))
 
 
 class TestSeed(unittest.TestCase):
@@ -1395,6 +1396,167 @@ class TestMartingaleIntersection(unittest.TestCase):
                 self.assertLessEqual(result, min(x, y) + 1)
 
 
+class TestDifferentPrecision(unittest.TestCase):
+    """Combining sketches with different p, by reducing the larger one."""
+
+    def make(self, p, start, count, **kwargs):
+        hll = HyperLogLog(p=p, **kwargs)
+        hll.add_range(start, count)
+        return hll
+
+    def test_reduce_gives_the_registers_of_a_smaller_sketch(self):
+        for p, small in ((4, 2), (10, 9), (10, 4), (14, 10), (12, 12), (16, 2)):
+            for count in (0, 1, 50, 3000, 40000):
+                for sparse in (True, False):
+                    with self.subTest(p=p, small=small, count=count, sparse=sparse):
+                        hll = self.make(p, 0, count, sparse=sparse)
+                        before = hll.to_bytes()
+                        reduced = hll.reduce(small)
+                        expected = self.make(small, 0, count, sparse=sparse)
+                        self.assertEqual(reduced.size(), 2**small)
+                        self.assertEqual(reduced.registers(), expected.registers())
+                        self.assertEqual(reduced._histogram(), expected._histogram())
+                        self.assertEqual(hll.to_bytes(), before)
+                        if sparse == hll._get_meta()['is_sparse']:
+                            self.assertEqual(reduced.cardinality(), expected.cardinality())
+                        # It must keep working
+                        for x in (reduced, expected):
+                            x.add_range(10**6, 5000)
+                        self.assertEqual(reduced.registers(), expected.registers())
+                        self.assertEqual(reduced._histogram(), expected._histogram())
+
+    def test_reduce_the_largest_ranks(self):
+        # All bits after the index are zero, or only the last one is set
+        for p, small in ((4, 2), (8, 3), (18, 6), (26, 5)):
+            for index in (0, 1, 2**(p - small) - 1, 2**(p - small), 2**p - 1):
+                for rest in (0, 1):
+                    element = murmur64a_preimage(index << (64 - p) | rest, 314)
+                    for sparse in (True, False) if p < 20 else (True,):
+                        for fingerprints in (True, False) if p < 20 else (False,):
+                            hll, expected = (HyperLogLog(p=x, sparse=sparse, fingerprints=fingerprints)
+                                             for x in (p, small))
+                            hll.add(element)
+                            expected.add(element)
+                            reduced = hll.reduce(small)
+                            self.assertEqual(reduced.registers(), expected.registers())
+                            if reduced._get_meta()['is_sparse'] == expected._get_meta()['is_sparse']:
+                                self.assertEqual(reduced.to_bytes()[40:], expected.to_bytes()[40:])
+
+    def test_reduce_sparse_keeps_the_tokens(self):
+        for fingerprints in (True, False):
+            hll = self.make(16, 0, 500, fingerprints=fingerprints)
+            expected = self.make(12, 0, 500, fingerprints=fingerprints)
+            self.assertEqual(hll.reduce(12).to_bytes(), expected.to_bytes())
+            # Becomes dense if there are too many tokens for the new size
+            reduced, expected = hll.reduce(5), self.make(5, 0, 500, fingerprints=fingerprints)
+            self.assertFalse(reduced._get_meta()['is_sparse'])
+            self.assertEqual(reduced.registers(), expected.registers())
+            self.assertAlmostEqual(reduced.cardinality('martingale'), 500, delta=1)
+
+    def test_reduce_keeps_the_martingale_estimate(self):
+        hll = self.make(14, 0, 200000)
+        estimate = hll.cardinality('martingale')
+        reduced = hll.reduce(8)
+        self.assertEqual(reduced.cardinality('martingale'), estimate)
+        self.assertEqual(reduced._get_meta()['added'], 200000)
+        reduced.add_range(200000, 10000)
+        self.assertAlmostEqual(reduced.cardinality('martingale'), 210000, delta=4000)
+
+    def test_reduce_to_the_same_size_copies(self):
+        for count in (100, 100000):
+            for fingerprints in (True, False):
+                hll = self.make(12, 0, count, seed=9, fingerprints=fingerprints)
+                copy = hll.reduce(p=12)
+                self.assertEqual(copy.to_bytes(), hll.to_bytes())
+                hll.add_range(count, 1000)
+                self.assertNotEqual(copy.to_bytes(), hll.to_bytes())
+        hll = HyperLogLog(p=12, max_sparse_buffer_size=7)
+        self.assertEqual(hll.reduce(12)._get_meta()['max_buffer_size'], 7)
+
+    def test_reduce_arguments(self):
+        hll = HyperLogLog(p=8)
+        for p in (9, 1, 0, -1, 64, 2**16 + 4):
+            with self.assertRaises(ValueError):
+                hll.reduce(p)
+        for args in ((), ('8',), (8, 9), (None,)):
+            with self.assertRaises(TypeError):
+                hll.reduce(*args)
+
+    def test_reduced_fingerprints(self):
+        # Exact from tokens, and nearly always from registers
+        for p, small, count, limit in ((16, 12, 10000, 0), (14, 12, 10**6, 0),
+                                       (14, 12, 16000, 0.08), (12, 8, 5000, 0.12)):
+            hll = self.make(p, 0, count, fingerprints=True)
+            expected = self.make(small, 0, count, fingerprints=True, sparse=False)
+            reduced = hll.reduce(small)
+            self.assertEqual(reduced.registers(), expected.registers())
+            a, b = (int.from_bytes(x.to_bytes()[40:], 'big') for x in (reduced, expected))
+            different = sum((a ^ b) >> 12*i & 4095 != 0 for i in range(2**small))
+            self.assertLessEqual(different/2**small, limit)
+
+    def test_merge(self):
+        for fingerprints in (True, False):
+            for n, m in ((100, 100), (100, 20000), (20000, 100), (50000, 60000)):
+                for p in (13, 16):
+                    with self.subTest(n=n, m=m, p=p, fingerprints=fingerprints):
+                        a = self.make(10, 0, n, fingerprints=fingerprints)
+                        b = self.make(p, n//2, m, fingerprints=fingerprints)
+                        before = b.to_bytes()
+                        a.merge(b)
+                        expected = self.make(10, 0, n//2 + m, fingerprints=fingerprints)
+                        expected.add_range(0, n)
+                        self.assertEqual(a.size(), 1024)
+                        self.assertEqual(a.registers(), expected.registers())
+                        self.assertEqual(a._histogram(), expected._histogram())
+                        self.assertEqual(b.to_bytes(), before)
+
+    def test_merge_of_a_smaller_sketch_is_rejected(self):
+        for count in (100, 100000):
+            a = self.make(12, 0, count)
+            before = a.to_bytes()
+            with self.assertRaisesRegex(ValueError, r'p=10 into one with p=12.*reduce\(10\)'):
+                a.merge(self.make(10, 0, 5))
+            self.assertEqual(a.to_bytes(), before)
+
+    def test_intersection(self):
+        for fingerprints in (True, False):
+            for p, q in ((16, 12), (12, 16), (13, 12)):
+                for n, m, common, delta in ((600, 600, 5, 1), (600, 50000, 300, 150),
+                                            (50000, 600, 300, 150),
+                                            (200000, 200000, 100000, 9000)):
+                    with self.subTest(p=p, q=q, n=n, m=m, fingerprints=fingerprints):
+                        a = self.make(p, 0, n, fingerprints=fingerprints)
+                        b = self.make(q, n - common, m, fingerprints=fingerprints)
+                        before = a.to_bytes(), b.to_bytes()
+                        for method in ('default', 'martingale'):
+                            result = a.intersection_cardinality(b, method)
+                            self.assertAlmostEqual(result, common, delta=delta)
+                            self.assertEqual(b.intersection_cardinality(a, method), result)
+                        self.assertEqual((a.to_bytes(), b.to_bytes()), before)
+
+    def test_intersection_of_sparse_sketches_is_the_same_for_any_p(self):
+        a, b = self.make(12, 0, 700), self.make(12, 650, 700)
+        c = self.make(20, 0, 700)
+        self.assertEqual(c.intersection_cardinality(b), a.intersection_cardinality(b))
+
+    def test_other_differences_are_still_rejected(self):
+        a = HyperLogLog(p=12)
+        for b in (HyperLogLog(p=14, seed=1), HyperLogLog(p=14, fingerprints=True)):
+            for method in (a.merge, a.intersection_cardinality):
+                with self.assertRaises(ValueError):
+                    method(b)
+
+    def test_subclass_with_base_class(self):
+        class Sub(HyperLogLog):
+            pass
+
+        a, b = Sub(p=10), self.make(10, 0, 100)
+        a.merge(b)
+        self.assertEqual(a.cardinality(), 100)
+        self.assertEqual(a.intersection_cardinality(b), 100)
+        self.assertIs(type(a.reduce(8)), HyperLogLog)
+
+
 class TestFingerprints(unittest.TestCase):
 
     def pair(self, p, n, m, overlap, seed=314, **kwargs):
@@ -1746,10 +1908,6 @@ class TestHash(unittest.TestCase):
 
 class TestMerging(unittest.TestCase):
 
-    def test_only_same_size_can_be_merged(self):
-        with self.assertRaises(Exception):
-            hll = HyperLogLog(4)
-            hll.merge(HyperLogLog(5))
 
     def test_merge_type_check(self):
         hll = HyperLogLog(4)
@@ -1986,11 +2144,6 @@ class TestIntersectionCardinality(unittest.TestCase):
         with self.assertRaises(TypeError):
             hll.intersection_cardinality(None)
 
-    def test_mismatched_p_raises_value_error(self):
-        a = HyperLogLog(8)
-        b = HyperLogLog(10)
-        with self.assertRaises(ValueError):
-            a.intersection_cardinality(b)
 
     def test_empty_hlls(self):
         a = HyperLogLog(12)
