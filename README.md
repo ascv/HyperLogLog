@@ -328,6 +328,10 @@ or `union_cardinality()` for just the estimate:
 3
 ```
 
+If both are in sparse representation (see below), `union_cardinality()` and
+`intersection_cardinality()` are nearly exact, also for a different `p`. `A | B` is
+only as accurate if the result is still sparse.
+
 Two `HyperLogLog` objects are equal if they have the same `p`, seed and
 fingerprint setting, the same representation (see below) and the same contents.
 This is the case if the same elements were added with the same settings, in any
@@ -359,13 +363,14 @@ smaller one. A larger one can be merged into a smaller one:
 
 The other way around raises `ValueError`, because `A` would lose accuracy for good.
 Reduce it first if that is intended. `A | B`, `union_cardinality()` and
-`intersection_cardinality()` don't change either one and accept them in any order. If both are sparse the estimate is nearly exact for any `p`.
+`intersection_cardinality()` don't change either one and accept them in any order.
+`A |= B` replaces `A` by `A | B`, so it can reduce `p` too.
 
-With fingerprints (see below), a few percent of the fingerprints can differ from
-those of a smaller `HyperLogLog`. This only happens if the larger one is dense and
-has about 0.4 to 4 elements per register. If the sets are nearly the same, the
-intersection is then estimated up to about 3% too low. The effect on small
-intersections is negligible.
+With fingerprints (see below), up to about 7% of the fingerprints can differ from
+those of a smaller `HyperLogLog`. This only happens if the larger one is dense, and
+mostly if it has about 0.4 to 4 elements per register. If the sets are nearly the
+same, the intersection is then estimated up to about 3% too low. The effect on
+small intersections is negligible.
 
 Intersection cardinality
 ------------------------
@@ -544,7 +549,7 @@ little-endian unless noted otherwise:
 | 7 | 1 | Fingerprint bits per register: 6, or 0 without fingerprints |
 | 8 | 8 | Seed |
 | 16 | 8 | Number of times an element was added |
-| 24 | 8 | Martingale estimate as an IEEE 754 double, 0 if sparse |
+| 24 | 8 | Martingale estimate (see below) as an IEEE 754 double, 0 if sparse |
 | 32 | 8 | Length of the data in bytes |
 | 40 | | Data |
 
@@ -562,6 +567,11 @@ The rank is the position of the first set bit after them, counting from 1, or
   index only the largest is kept. With fingerprints it is
   `index << 12 | rank << 6 | fingerprint`, where the index is the first 20 bits and
   the rank is up to 45. All different tokens are kept.
+
+`p` is from 2 to 63, and at most 26 for sparse data or 20 with fingerprints. Any
+number of tokens can be stored: `from_bytes()` switches to dense representation if
+they take as much memory as the registers. A program that writes dense data without
+updating a martingale estimate should store its cardinality estimate instead.
 
 Martingale estimator
 --------------------

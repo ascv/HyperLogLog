@@ -1056,6 +1056,34 @@ class TestState(unittest.TestCase):
                 hll.add_range(5000, 5000)
                 self.assertAlmostEqual(hll.cardinality(), 5000 + n, delta=1500)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'needs /proc and RLIMIT_AS')
+    def test_out_of_memory_keeps_the_object(self):
+        # The switch to 6 MiB of dense registers fails for some of these limits
+        code = (
+            'import resource, struct\n'
+            'from HLL import HyperLogLog\n'
+            'data = b"".join(struct.pack("<I", i << 6 | 1) for i in range(2**21))\n'
+            'data = struct.pack("<3sBBBBBQQdQ", b"HLL", 1, 0, 23, 1, 0, 9, 0, 0.0,\n'
+            '                   len(data)) + data\n'
+            'hll = HyperLogLog(p=4)\n'
+            'hll.add("x")\n'
+            'before = hll.to_bytes()\n'
+            'failed = 0\n'
+            'for extra in range(24):\n'
+            '    with open("/proc/self/statm") as f:\n'
+            '        used = int(f.read().split()[0]) * resource.getpagesize()\n'
+            '    resource.setrlimit(resource.RLIMIT_AS, (used + extra * 2**20, -1))\n'
+            '    try:\n'
+            '        hll.__setstate__(data)\n'
+            '        break\n'
+            '    except MemoryError:\n'
+            '        failed += 1\n'
+            '        assert hll.to_bytes() == before\n'
+            'assert failed > 8 and hll.size() == 2**23, failed\n'
+        )
+        subprocess.run([sys.executable, '-c', code], check=True,
+                       cwd=os.path.dirname(os.path.abspath(HLL.__file__)))
+
     def test_too_many_tokens_become_dense(self):
         tokens = b''.join((i << 6 | 1).to_bytes(4, 'little') for i in range(5000))
         hll = HyperLogLog.from_bytes(serialize(12, tokens))
@@ -1585,8 +1613,19 @@ class TestUnion(unittest.TestCase):
                             union = x | y
                             self.assertEqual(union, expected)
                             self.assertEqual(union.cardinality(), expected.cardinality())
-                            self.assertEqual(x.union_cardinality(y), expected.cardinality())
+                            if x._get_meta()['is_sparse'] and y._get_meta()['is_sparse']:
+                                self.assertAlmostEqual(x.union_cardinality(y),
+                                                       max(n, n//2 + m), delta=1)
+                            else:
+                                self.assertEqual(x.union_cardinality(y), expected.cardinality())
                         self.assertEqual((a.to_bytes(), b.to_bytes()), before)
+
+    def test_sparse_unions_are_nearly_exact(self):
+        for p, q, n, m in ((20, 12, 100000, 100), (12, 12, 700, 700)):
+            a, b = self.make(p, 0, n), self.make(q, n, m)
+            self.assertFalse((a | b)._get_meta()['is_sparse'])
+            for x, y in ((a, b), (b, a)):
+                self.assertAlmostEqual(x.union_cardinality(y), n + m, delta=10 if n > 1000 else 1)
 
     def test_with_itself(self):
         for n in (100, 50000):

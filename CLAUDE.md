@@ -36,7 +36,8 @@ make clean            # Remove build artifacts
 
 ### Core Components
 
-- **`src/hll.c`** - Main C implementation (~2000 lines). Contains Python C API bindings, all HyperLogLog methods, and dual register storage logic.
+- **`src/hll.c`** - Main C implementation (~2500 lines). Contains Python C API bindings, all HyperLogLog methods, and dual register storage logic.
+- **`HLL-stubs/__init__.pyi`** - Type hints. Update them with every API change; a test compares them.
 - **`src/hll.h`** - Header with forward declarations.
 - **`lib/murmur2.c`** - Murmur64A hash function implementation.
 - **`lib/murmur2.h`** - Hash function header.
@@ -61,7 +62,11 @@ hll.add_many(['a', 'b']) # Add every item of an iterable
 hll.cardinality()        # Get estimate (returns int)
 hll.cardinality(method='martingale')  # Less error if not merged, but depends on insertion order
 hll.intersection_cardinality(other_hll)  # Better for small overlaps with fingerprints=True
-hll.merge(other_hll)     # Merge another HyperLogLog (must have same p)
+hll.merge(other_hll)     # Merge another HyperLogLog (same or larger p)
+hll | other_hll          # Union as a new HyperLogLog, with the smaller p
+hll.union_cardinality(other_hll)
+hll.reduce(10)           # Copy with a smaller p
+hll.to_bytes()           # Serialize; HyperLogLog.from_bytes() loads it. Format: see README
 hll.hash('data')         # Get Murmur64A hash value
 hll.get_register(i)      # Get register value (0-63)
 hll.size()               # Number of registers
