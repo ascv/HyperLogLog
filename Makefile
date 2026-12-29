@@ -2,7 +2,7 @@
 
 PY ?= python3
 PACKAGE ?= HLL
-CPYTHONS ?= cp39 cp310 cp311 cp312 cp313 cp314
+CPYTHONS ?= cp39 cp310 cp311 cp312 cp313 cp314 cp315
 
 help:
 	@echo "Targets:"

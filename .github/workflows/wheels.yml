@@ -76,8 +76,8 @@ jobs:
       - name: Check
         run: |
           ls -l dist
-          # 6 Python versions, each for manylinux, musllinux and macOS on 2 architectures
-          test "$(ls dist/*.whl | wc -l)" -eq 36
+          # 7 Python versions, each for manylinux, musllinux and macOS on 2 architectures
+          test "$(ls dist/*.whl | wc -l)" -eq 42
           test "$(ls dist/*.tar.gz | wc -l)" -eq 1
           python -m pip install twine
           python -m twine check --strict dist/*
