@@ -637,7 +637,10 @@ static inline int checkInitialized(HyperLogLog* self)
 static int flushBuffer(HyperLogLog* self)
 {
     if (checkInitialized(self) < 0) return -1;
-    if (!self->isSparse || self->bufferSize == 0) return 0;
+    if (!self->isSparse) return 0;
+
+    /* Still checks the limit, in case an earlier switch ran out of memory */
+    if (self->bufferSize == 0) return limitTokens(self);
 
     SparseEntry* buffer = self->sparseBuffer;
     uint64_t count = 1;
@@ -1089,6 +1092,7 @@ static PyObject* HyperLogLog_hash(HyperLogLog* self, PyObject* item)
     Py_ssize_t dataLen;
     Py_buffer view;
 
+    if (checkInitialized(self) < 0) return NULL;
     if (getHashInput(item, "hash() argument", &data, &dataLen, &view) < 0) return NULL;
 
     uint64_t hash = MurmurHash64A((void*) data, dataLen, self->seed);
@@ -1744,6 +1748,8 @@ static PyObject* HyperLogLog_reduce(HyperLogLog* self)
 /* Gets the seed value used in the Murmur hash. */
 static PyObject* HyperLogLog_seed(HyperLogLog* self)
 {
+    if (checkInitialized(self) < 0) return NULL;
+
     return PyLong_FromUnsignedLongLong(self->seed);
 }
 
@@ -2125,6 +2131,8 @@ static PyObject* HyperLogLog_set_state(HyperLogLog* self, PyObject* args)
 /* Gets the number of registers. */
 static PyObject* HyperLogLog_size(HyperLogLog* self)
 {
+    if (checkInitialized(self) < 0) return NULL;
+
     return PyLong_FromUnsignedLongLong(self->size);
 }
 
