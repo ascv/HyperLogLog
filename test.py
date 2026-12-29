@@ -213,6 +213,8 @@ class TestLargePrecision(unittest.TestCase):
                 self.assertEqual(hll._histogram()[0], 2**p)
 
     @unittest.skipUnless(sys.platform == 'linux', 'needs RLIMIT_AS')
+    @unittest.skipIf('asan' in os.environ.get('LD_PRELOAD', ''),
+                     'AddressSanitizer needs more memory than the limit')
     def test_pickle_out_of_memory(self):
         # The registers for p=29 take 384 MiB, so a copy is over the limit
         code = (
