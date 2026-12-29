@@ -575,7 +575,8 @@ static int transformToDense(HyperLogLog* self) {
 
     if (registers == NULL) {
         char msg[128];
-        snprintf(msg, sizeof(msg), "Failed to allocate %lu bytes.", bytes);
+        snprintf(msg, sizeof(msg), "Failed to allocate %llu bytes.",
+                 (unsigned long long)bytes);
         PyErr_SetString(PyExc_MemoryError, msg);
         return -1;
     }
@@ -1209,7 +1210,8 @@ static int initSketch(HyperLogLog* self, unsigned p, uint64_t seed, bool sparse,
 
         if (new.registers == NULL) {
             char msg[128];
-            snprintf(msg, sizeof(msg), "Failed to allocate %lu bytes. Use a smaller p.", bytes);
+            snprintf(msg, sizeof(msg), "Failed to allocate %llu bytes. Use a smaller p.",
+                     (unsigned long long)bytes);
             free(new.histogram);
             PyErr_SetString(PyExc_MemoryError, msg);
             return -1;
