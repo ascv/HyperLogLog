@@ -295,6 +295,7 @@ class TestInitialization(unittest.TestCase):
                      lambda h: h._histogram(), lambda h: h.__reduce__(),
                      lambda h: h.__setstate__(other.__reduce__()[2]),
                      lambda h: h.to_bytes(), lambda h: h.reduce(2),
+                     lambda h: h.hash('x'), lambda h: h.seed(), lambda h: h.size(),
                      lambda h: h == h, lambda h: other != h, lambda h: other | h,
                      lambda h: h | other, lambda h: h.union_cardinality(other),
                      lambda h: h.merge(HyperLogLog.__new__(HyperLogLog)),
@@ -1082,6 +1083,35 @@ class TestState(unittest.TestCase):
             '        failed += 1\n'
             '        assert hll.to_bytes() == before\n'
             'assert failed > 8 and hll.size() == 2**23, failed\n'
+        )
+        subprocess.run([sys.executable, '-c', code], check=True,
+                       cwd=os.path.dirname(os.path.abspath(HLL.__file__)))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'needs /proc and RLIMIT_AS')
+    def test_out_of_memory_in_switch_to_dense_is_retried(self):
+        # Reading the sketch merges the buffered tokens and then allocates 3 MiB
+        # of dense registers, which fails for some of these limits
+        code = (
+            'import resource\n'
+            'from HLL import HyperLogLog\n'
+            'expected = HyperLogLog(p=22)\n'
+            'expected.add_range(0, 800000)\n'
+            'expected = expected.to_bytes()\n'
+            'failed = 0\n'
+            'for extra in range(0, 40):\n'
+            '    hll = HyperLogLog(p=22, max_sparse_buffer_size=900000)\n'
+            '    hll.add_range(0, 800000)\n'
+            '    with open("/proc/self/statm") as f:\n'
+            '        used = int(f.read().split()[0]) * resource.getpagesize()\n'
+            '    resource.setrlimit(resource.RLIMIT_AS, (used + extra * 2**18, -1))\n'
+            '    try:\n'
+            '        hll.cardinality()\n'
+            '    except MemoryError:\n'
+            '        failed += 1\n'
+            '    resource.setrlimit(resource.RLIMIT_AS, (-1, -1))\n'
+            '    assert hll.to_bytes() == expected, extra\n'
+            '    del hll\n'
+            'assert failed > 8, failed\n'
         )
         subprocess.run([sys.executable, '-c', code], check=True,
                        cwd=os.path.dirname(os.path.abspath(HLL.__file__)))
