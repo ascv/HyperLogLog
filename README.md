@@ -35,8 +35,8 @@ print(estimate)
 Changelog
 =========
 
-4.0 (unreleased)
-----------------
+4.0
+---
 
 **Breaking changes:**
 
