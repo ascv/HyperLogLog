@@ -47,7 +47,7 @@ wheel_manylinux:
 	    rm -rf build/; \
 	    for tag in $(CPYTHONS); do \
 	      pydir=$$(ls -d /opt/python/$${tag}-* 2>/dev/null | head -1) || true; \
-	      [ -z "$$pydir" ] && echo "Skipping $$tag (not found)" && continue; \
+	      [ -z "$$pydir" ] && echo "$$tag not found, pull a newer image" && exit 1; \
 	      echo "=== $$tag ==="; \
 	      $$pydir/bin/pip install -q build && \
 	      $$pydir/bin/python -m build --wheel || exit 1; \
@@ -66,7 +66,7 @@ wheel_musllinux:
 	    rm -rf build/; \
 	    for tag in $(CPYTHONS); do \
 	      pydir=$$(ls -d /opt/python/$${tag}-* 2>/dev/null | head -1) || true; \
-	      [ -z "$$pydir" ] && echo "Skipping $$tag (not found)" && continue; \
+	      [ -z "$$pydir" ] && echo "$$tag not found, pull a newer image" && exit 1; \
 	      echo "=== $$tag ==="; \
 	      $$pydir/bin/pip install -q build && \
 	      $$pydir/bin/python -m build --wheel || exit 1; \
@@ -83,7 +83,7 @@ wheel_musllinux:
 dist: clean sdist wheel_manylinux wheel_musllinux
 
 check:
-	$(PY) -m twine check dist/*
+	$(PY) -m twine check --strict dist/*
 
 upload: check
 	@if ls dist/*-linux_x86_64.whl >/dev/null 2>&1; then \

@@ -33,8 +33,8 @@ make clean            # Remove build artifacts
 ```
 
 CI (GitHub Actions): `.github/workflows/tests.yml` tests every PR and push to `master`.
-`.github/workflows/wheels.yml` builds and tests all release files, on `v*` tags or when started
-by hand. It doesn't upload them to PyPI. When adding a Python version, update both workflows
+`.github/workflows/wheels.yml` builds and tests all release files, on `v*` tags, when started
+by hand, or when a PR changes the build files. It doesn't upload them to PyPI. When adding a Python version, update both workflows
 (including the expected number of wheels), `pyproject.toml`, `setup.py` and the `Makefile`.
 
 ## Architecture
