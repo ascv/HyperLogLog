@@ -32,6 +32,11 @@ make upload_test      # Upload to TestPyPI
 make clean            # Remove build artifacts
 ```
 
+CI (GitHub Actions): `.github/workflows/tests.yml` tests every PR and push to `master`.
+`.github/workflows/wheels.yml` builds and tests all release files, on `v*` tags or when started
+by hand. It doesn't upload them to PyPI. When adding a Python version, update both workflows
+(including the expected number of wheels), `pyproject.toml`, `setup.py` and the `Makefile`.
+
 ## Architecture
 
 ### Core Components
