@@ -6,9 +6,20 @@ on:
   workflow_dispatch:
   push:
     tags: ['v*']
+  # A trial build when a PR changes how the files are built
+  pull_request:
+    paths:
+      - .github/workflows/wheels.yml
+      - pyproject.toml
+      - setup.py
+      - MANIFEST.in
 
 permissions:
   contents: read
+
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   wheels:
@@ -79,6 +90,13 @@ jobs:
           # 7 Python versions, each for manylinux, musllinux and macOS on 2 architectures
           test "$(ls dist/*.whl | wc -l)" -eq 42
           test "$(ls dist/*.tar.gz | wc -l)" -eq 1
+          # A tag must match the version of the files (v4.0.0rc1 may build 4.0.0)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+            version="${version%%rc*}"
+            test "$(ls dist/*-"$version"-*.whl | wc -l)" -eq 42
+            test "$(ls dist/*-"$version".tar.gz | wc -l)" -eq 1
+          fi
           python -m pip install twine
           python -m twine check --strict dist/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
