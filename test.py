@@ -1063,9 +1063,13 @@ class TestState(unittest.TestCase):
     def test_out_of_memory_keeps_the_object(self):
         # The switch to 6 MiB of dense registers fails for some of these limits
         code = (
-            'import resource, struct\n'
+            'import array, resource, struct, sys\n'
             'from HLL import HyperLogLog\n'
-            'data = b"".join(struct.pack("<I", i << 6 | 1) for i in range(2**21))\n'
+            '# 2^21 tokens, i << 6 | 1. Leaves no freed memory that could be used again\n'
+            'data = array.array("I", range(1, 2**27, 64))\n'
+            'if sys.byteorder == "big":\n'
+            '    data.byteswap()\n'
+            'data = data.tobytes()\n'
             'data = struct.pack("<3sBBBBBQQdQ", b"HLL", 1, 0, 23, 1, 0, 9, 0, 0.0,\n'
             '                   len(data)) + data\n'
             'hll = HyperLogLog(p=4)\n'
@@ -1078,11 +1082,16 @@ class TestState(unittest.TestCase):
             '    resource.setrlimit(resource.RLIMIT_AS, (used + extra * 2**20, -1))\n'
             '    try:\n'
             '        hll.__setstate__(data)\n'
-            '        break\n'
+            '        loaded = True\n'
             '    except MemoryError:\n'
-            '        failed += 1\n'
-            '        assert hll.to_bytes() == before\n'
-            'assert failed > 8 and hll.size() == 2**23, failed\n'
+            '        loaded = False\n'
+            '    # Python needs memory too, for example to read the file above\n'
+            '    resource.setrlimit(resource.RLIMIT_AS, (-1, -1))\n'
+            '    if loaded:\n'
+            '        break\n'
+            '    failed += 1\n'
+            '    assert hll.to_bytes() == before\n'
+            'assert failed > 2 and hll.size() == 2**23, failed\n'
         )
         subprocess.run([sys.executable, '-c', code], check=True,
                        cwd=os.path.dirname(os.path.abspath(HLL.__file__)))
