@@ -49,10 +49,11 @@ Changelog
   registers are allocated up front (96 MiB for `p=27`). Sparse HyperLogLogs of
   this size that were pickled in 3.x can't be loaded, because their registers
   were already wrong (see bug fixes).
-* The pickle format has changed, it now uses the same bytes as `to_bytes()`. Objects pickled in 3.x can be loaded, but
-  objects pickled in 4.0 can't be loaded in 3.x. A sparse `HyperLogLog` from
-  3.x becomes dense when loaded, because it lacks the extra hash bits that
-  sparse representation now stores. Its registers and estimate are the same.
+* The pickle format has changed, it now uses the same bytes as `to_bytes()`.
+  Objects pickled in 3.x can be loaded, but objects pickled in 4.0 can't be
+  loaded in 3.x. A sparse `HyperLogLog` from 3.x becomes dense when loaded,
+  because it lacks the extra hash bits that sparse representation now stores.
+  Its registers and estimate are the same.
 * HyperLogLogs are now compared by their contents, so two with the same elements
   are equal. As usual for objects that can change, they are no longer hashable and
   can't be in a `set` or be the keys of a `dict`.
@@ -60,6 +61,9 @@ Changelog
   `TypeError` if it does not describe a valid `HyperLogLog`.
 * Estimates of sparse HyperLogLogs differ from 3.x (see below). Merging a dense
   `HyperLogLog` into a sparse one always makes it dense.
+* A sparse `HyperLogLog` now becomes dense after a fixed number of elements, 768
+  for `p=12`. `max_sparse_list_size` no longer affects this, it only sets the
+  default size of the buffer.
 
 **New features:**
 
@@ -67,6 +71,8 @@ Changelog
   representation now stores 26 bits of each hash instead of a register index,
   still using 4 bytes per entry. With `p=12` the typical error for up to 768
   elements is about 0.01%, down from 1.1%.
+* The default estimate no longer depends on the order in which elements were
+  added or merged, or on when it was queried.
 * `intersection_cardinality()` is nearly exact when both HyperLogLogs are
   sparse, even if they have few elements in common.
 * `intersection_cardinality()` is more accurate for dense HyperLogLogs. It now
@@ -87,6 +93,8 @@ Changelog
 * HyperLogLogs with different `p` can be combined. `merge()` accepts one with a
   larger `p`, `intersection_cardinality()` accepts any, and `reduce(p)` gives a
   copy with a smaller `p`.
+* `merge()` and `intersection_cardinality()` accept a `HyperLogLog` when called on
+  an object of a subclass.
 * Added `A | B` and `union_cardinality()` for unions without changing either
   HyperLogLog.
 * Added `HLL.__version__`, type hints, help texts with signatures and a readable
@@ -94,10 +102,12 @@ Changelog
 * Added `add_many(iterable)` for adding every element of an iterable in one
   call. This is about twice as fast as calling `add()` in a loop on a list.
 * `add()` and `hash()` now also accept `bytearray`, `memoryview` and other
-  objects that export a contiguous buffer.
+  objects that export a contiguous buffer. The `TypeError` for other types is
+  clearer.
 * `seed` accepts the full 64 bit range, 0 to 2^64 - 1. Seeds above 2^31 - 1
   used to raise `OverflowError`.
-* Added wheels for Python 3.14.
+* Added support and wheels for Python 3.14 and 3.15.
+* Added wheels for ARM Linux and for macOS (Intel and ARM).
 * Added `benchmark.py` for timing inserts, cardinality, merge and pickling,
   and for comparing two builds.
 
@@ -107,6 +117,9 @@ Changelog
   argument tuple. Calling `add()` in a loop is 2-3x faster.
 * Pickles store registers as bytes instead of a list of integers, which makes
   them smaller and faster to write and load.
+* Merging a sparse `HyperLogLog` into a dense one only visits the registers that
+  the sparse one uses. For `p=14` and 500 elements this takes about 2 us instead
+  of 110 us.
 
 **Bug fixes:**
 
@@ -587,8 +600,8 @@ a register:
 ```
 
 Its error is about `0.83 / sqrt(2^p)` instead of `1.04 / sqrt(2^p)`. For `p=12`
-that is 1.3% instead of 1.6%, and 1.1% with fingerprints. The difference to the default is that the estimate
-also depends on the order in which elements were added:
+that is 1.3% instead of 1.6%, and 1.1% with fingerprints. Unlike the default, the
+estimate also depends on the order in which elements were added:
 
 * Two HyperLogLogs with the same elements can give different estimates.
 * When a merge with a dense `HyperLogLog` changes any registers, the running
