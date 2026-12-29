@@ -1090,31 +1090,38 @@ class TestState(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'linux', 'needs /proc and RLIMIT_AS')
     def test_out_of_memory_in_switch_to_dense_is_retried(self):
         # Reading the sketch merges the buffered tokens and then allocates 3 MiB
-        # of dense registers, which fails for some of these limits
+        # of dense registers, which fails for some of these limits. Each limit
+        # gets a new process, because freed memory would be used again.
         code = (
-            'import resource\n'
+            'import resource, sys\n'
             'from HLL import HyperLogLog\n'
             'expected = HyperLogLog(p=22)\n'
             'expected.add_range(0, 800000)\n'
             'expected = expected.to_bytes()\n'
-            'failed = 0\n'
-            'for extra in range(0, 40):\n'
-            '    hll = HyperLogLog(p=22, max_sparse_buffer_size=900000)\n'
-            '    hll.add_range(0, 800000)\n'
-            '    with open("/proc/self/statm") as f:\n'
-            '        used = int(f.read().split()[0]) * resource.getpagesize()\n'
-            '    resource.setrlimit(resource.RLIMIT_AS, (used + extra * 2**18, -1))\n'
-            '    try:\n'
-            '        hll.cardinality()\n'
-            '    except MemoryError:\n'
-            '        failed += 1\n'
-            '    resource.setrlimit(resource.RLIMIT_AS, (-1, -1))\n'
-            '    assert hll.to_bytes() == expected, extra\n'
-            '    del hll\n'
-            'assert failed > 8, failed\n'
+            'hll = HyperLogLog(p=22, max_sparse_buffer_size=900000)\n'
+            'hll.add_range(0, 800000)\n'
+            'with open("/proc/self/statm") as f:\n'
+            '    used = int(f.read().split()[0]) * resource.getpagesize()\n'
+            'limit = used + int(sys.argv[1]) * 2**20\n'
+            'resource.setrlimit(resource.RLIMIT_AS, (limit, -1))\n'
+            'try:\n'
+            '    hll.cardinality()\n'
+            '    result = "read"\n'
+            'except MemoryError:\n'
+            '    result = "failed"\n'
+            'resource.setrlimit(resource.RLIMIT_AS, (-1, -1))\n'
+            'assert hll.to_bytes() == expected\n'
+            'print(result)\n'
         )
-        subprocess.run([sys.executable, '-c', code], check=True,
-                       cwd=os.path.dirname(os.path.abspath(HLL.__file__)))
+        results = []
+        for extra in range(16):
+            result = subprocess.run([sys.executable, '-c', code, str(extra)],
+                                    capture_output=True, text=True,
+                                    cwd=os.path.dirname(os.path.abspath(HLL.__file__)))
+            self.assertEqual(result.returncode, 0, (extra, result.stderr))
+            results.append(result.stdout.strip())
+        self.assertIn('failed', results)
+        self.assertEqual(results[-1], 'read')
 
     def test_too_many_tokens_become_dense(self):
         tokens = b''.join((i << 6 | 1).to_bytes(4, 'little') for i in range(5000))
