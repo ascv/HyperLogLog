@@ -10,16 +10,13 @@ HyperLogLog [2] using a Murmur64A hash.
 Quick start
 ===========
 
-Install Python development libraries. This step will depend on your OS. On
-Ubuntu 24.04 LTS:
-```
-sudo apt install python-dev-is-python3
-```
-
-Install HLL:
 ```
 pip install HLL
 ```
+
+There are wheels for Linux and macOS on x86-64 and ARM, for Python 3.9 to 3.15.
+On other platforms pip builds from source, which needs a C compiler and the
+Python headers (`sudo apt install python3-dev` on Ubuntu).
 
 Example usage:
 ```
@@ -31,220 +28,6 @@ hll.add('some data')
 estimate = hll.cardinality()
 print(estimate)
 ```
-
-Changelog
-=========
-
-4.0
----
-
-**Breaking changes:**
-
-* `add()` now returns `None`. It used to return whether a register was
-  updated, but only in dense representation; in sparse representation it
-  always returned `False`.
-* `merge()` and `intersection_cardinality()` now raise `ValueError` if the two
-  HyperLogLogs have different seeds. The result used to be meaningless.
-* HyperLogLogs with `p` above 26 always use dense representation, so their
-  registers are allocated up front (96 MiB for `p=27`). Sparse HyperLogLogs of
-  this size that were pickled in 3.x can't be loaded, because their registers
-  were already wrong (see bug fixes).
-* The pickle format has changed, it now uses the same bytes as `to_bytes()`.
-  Objects pickled in 3.x can be loaded, but objects pickled in 4.0 can't be
-  loaded in 3.x. A sparse `HyperLogLog` from 3.x becomes dense when loaded,
-  because it lacks the extra hash bits that sparse representation now stores.
-  Its registers and estimate are the same.
-* HyperLogLogs are now compared by their contents, so two with the same elements
-  are equal. As usual for objects that can change, they are no longer hashable and
-  can't be in a `set` or be the keys of a `dict`.
-* Unpickling now validates the pickled state and raises `ValueError` or
-  `TypeError` if it does not describe a valid `HyperLogLog`.
-* Estimates of sparse HyperLogLogs differ from 3.x (see below). Merging a dense
-  `HyperLogLog` into a sparse one always makes it dense.
-* A sparse `HyperLogLog` now becomes dense after a fixed number of elements, 768
-  for `p=12`. `max_sparse_list_size` no longer affects this, it only sets the
-  default size of the buffer.
-
-**New features:**
-
-* Estimates are nearly exact while a `HyperLogLog` is sparse. Sparse
-  representation now stores 26 bits of each hash instead of a register index,
-  still using 4 bytes per entry. With `p=12` the typical error for up to 768
-  elements is about 0.01%, down from 1.1%.
-* The default estimate no longer depends on the order in which elements were
-  added or merged, or on when it was queried.
-* `intersection_cardinality()` is nearly exact when both HyperLogLogs are
-  sparse, even if they have few elements in common.
-* `intersection_cardinality()` is more accurate for dense HyperLogLogs. It now
-  maximizes the joint likelihood of the registers. Before, it used a closed form
-  that was described as this method but only slightly better than
-  inclusion-exclusion. For two sets of the same size with 1% of their union in
-  common, the typical error is about half of what it was. A query takes
-  longer, about 50 us instead of 12 us for `p=12`.
-* Added `HyperLogLog(fingerprints=True)`, which stores 6 more bits per register to
-  estimate small intersections better. If two sets of the same size have 1% of
-  their union in common, the typical error is about 40% of that without them.
-* Added `cardinality(method='martingale')`, an estimate with about 20% less
-  error than the default for HyperLogLogs that are not merged. It is also
-  available for `intersection_cardinality()`, where it helps if the intersection
-  is large.
-* Added `to_bytes()` and `from_bytes()` for storing a HyperLogLog in a documented
-  format that doesn't depend on Python and that is safe to load.
-* HyperLogLogs with different `p` can be combined. `merge()` accepts one with a
-  larger `p`, `intersection_cardinality()` accepts any, and `reduce(p)` gives a
-  copy with a smaller `p`.
-* `merge()` and `intersection_cardinality()` accept a `HyperLogLog` when called on
-  an object of a subclass.
-* Added `A | B` and `union_cardinality()` for unions without changing either
-  HyperLogLog.
-* Added `HLL.__version__`, type hints, help texts with signatures and a readable
-  `repr()`. `sys.getsizeof()` now includes the registers.
-* Added `add_many(iterable)` for adding every element of an iterable in one
-  call. This is about twice as fast as calling `add()` in a loop on a list.
-* `add()` and `hash()` now also accept `bytearray`, `memoryview` and other
-  objects that export a contiguous buffer. The `TypeError` for other types is
-  clearer.
-* `seed` accepts the full 64 bit range, 0 to 2^64 - 1. Seeds above 2^31 - 1
-  used to raise `OverflowError`.
-* Added support and wheels for Python 3.14 and 3.15.
-* Added wheels for ARM Linux and for macOS (Intel and ARM).
-* Added `benchmark.py` for timing inserts, cardinality, merge and pickling,
-  and for comparing two builds.
-
-**Performance:**
-
-* `add()` and `hash()` take their argument directly instead of parsing an
-  argument tuple. Calling `add()` in a loop is 2-3x faster.
-* Pickles store registers as bytes instead of a list of integers, which makes
-  them smaller and faster to write and load.
-* Merging a sparse `HyperLogLog` into a dense one only visits the registers that
-  the sparse one uses. For `p=14` and 500 elements this takes about 2 us instead
-  of 110 us.
-
-**Bug fixes:**
-
-* Fixed the estimate being undefined when every register holds the largest
-  value.
-* Fixed very large values of `max_sparse_buffer_size` allocating a buffer that
-  was too small, which `add()` then wrote past.
-* Fixed `max_sparse_list_size=1` writing past the end of an empty buffer.
-* Fixed a register value of 65 being produced when every hashed bit after
-  the register index was zero. In dense representation this overwrote the
-  neighbouring register and wrote past the end of the register histogram;
-  in sparse representation the value was stored as 1. Random input triggers
-  this with probability 2^-(64 - p) per element.
-* Fixed `cardinality()` using the wrong histogram count for registers that
-  hold the largest value. Estimates only change for sketches with such
-  registers.
-* Fixed a crash when adding or hashing an input of 2 GiB or more, and only a
-  prefix being hashed for inputs of 4 GiB or more.
-* Fixed register indexes being cut down to 26 bits in sparse representation,
-  which stored values in the wrong registers when `p` was above 26.
-* Fixed reads and writes of register 0 also accessing the byte before the
-  register array in dense representation.
-* Fixed a crash when pickling runs out of memory, and a crash and memory leaks
-  when `__init__()` is called again on an existing `HyperLogLog`.
-* Fixed a crash in `add()` if `__init__()` failed or was never called.
-* Fixed `size()` returning a wrong number when `p` was above 30.
-* Fixed `p=63` allocating a single byte for the registers in dense
-  representation.
-* Fixed the constructor accepting some values of `p` that are out of range.
-  For example, `p=65548` was treated as `p=12`.
-* The register histogram is now rebuilt from the registers when unpickling,
-  and the cached cardinality is recomputed, so neither can disagree with the
-  registers.
-
-3.0
----
-
-**New features:**
-
-* Added `intersection_cardinality()` for estimating the intersection of two
-  HyperLogLogs using Ertl's Joint Maximum Likelihood Estimation (JMLE) method.
-* Added `registers()` which returns all register values as a `bytes` object
-  of length 2^p.
-* Added `add_range(start, count)` for bulk insertion of sequential integers
-  without Python-to-C overhead.
-* Added type checking to `merge()` — passing non-HyperLogLog objects now
-  raises `TypeError`.
-
-**Sparse representation rewrite:**
-
-* Replaced the sparse linked list with a sorted dynamic array of packed
-  entries. Each entry is 4 bytes (down from 16+ bytes per linked list node),
-  improving cache locality and reducing memory overhead.
-* Sparse-to-dense conversion is now based on allocated capacity vs dense
-  representation size, instead of a fixed count threshold. The HyperLogLog
-  switches to dense when the sparse array allocation would exceed the
-  equivalent dense storage.
-* Sparse-sparse `merge()` now uses a two-pointer merge in O(n) time instead
-  of iterating all 2^p registers.
-
-**Bug fixes:**
-
-* Fixed `transformToDense` not returning an error on allocation failure,
-  leading to NULL pointer dereference.
-* Fixed memory leaks in error paths where `malloc`'d error messages were
-  never freed.
-* Fixed double-counting in `add_range()` where `added` was incremented twice
-  per element.
-* Fixed incorrect `Py_ssize_t` types for `PyArg_ParseTuple` `s#` format in
-  `add()` and `hash()`.
-* Fixed `_get_meta()` reporting incorrect `max_buffer_size`.
-
-**Cleanup:**
-
-* Removed stale `setMemoryErrorMsg` declaration from header.
-* Removed unused `.travis.yml`.
-* Synced version strings across `hll.c` and `setup.py`.
-
-2.4
----
-
-* Use compiler built-ins for leading zero counts if using GCC or Clang.
-
-2.3
----
-
-* Fix bug causing cardinalities on the order of $2^{45}$ to be
-  under-estimated.
-
-2.2
----
-
-* Remove support for Python 2.7.
-
-2.1
----
-
-**Deprecation notice**: this is the last supported version for Python 2.7.x.
-
-* Fixed bug where HyperLogLogs of unequal sizes could be merged.
-* Fixed bug causing cardinality estimates to be off when repeatedly merging
-  sparse HyperLogLogs loaded from a pickle dump.
-
-2.0
----
-
-* Algorithm has been updated to a 64 bit version [2]. This fixes the
-  spike in relative error when switching from linear counting in the
-  original HyperLogLog algorithm.
-* Hash function has been updated to the 64 bit Murmur64A function.
-* More efficiently store registers using a combination of sparse and dense
-  representations.
-* Improved method for counting the number of leading zeroes.
-* Changed the return type of `cardinality()` from float to integer.
-* Changed the return logic of `add()`. This method no longer always indicates
-  if a register was updated using its return value. This behavior is only
-  preserved in dense representation. In sparse representation, `add()` always
-  returns `False`.
-* `HyperLogLog` objects pickled in 1.x and 2.x are not compatible.
-* Added `get_register()`
-* Added `hash()`
-* Added `_get_meta()`
-* Deprecated `murmur2_hash()`
-* Deprecated `registers()`
-* Deprecated `set_register()`
 
 Documentation
 =============
@@ -624,6 +407,120 @@ no real difference.
 
 Both methods give the same, nearly exact estimate in sparse representation. The
 running estimate is always maintained, so either method can be used at any time.
+
+Changelog
+=========
+
+4.0
+---
+
+**Breaking changes:**
+
+* `add()` now returns `None`. It used to return whether a register was
+  updated, but only in dense representation; in sparse representation it
+  always returned `False`.
+* `merge()` and `intersection_cardinality()` now raise `ValueError` if the two
+  HyperLogLogs have different seeds. The result used to be meaningless.
+* HyperLogLogs with `p` above 26 always use dense representation, so their
+  registers are allocated up front (96 MiB for `p=27`). Sparse HyperLogLogs of
+  this size that were pickled in 3.x can't be loaded, because their registers
+  were already wrong (see bug fixes).
+* The pickle format has changed, it now uses the same bytes as `to_bytes()`.
+  Objects pickled in 3.x can be loaded, but objects pickled in 4.0 can't be
+  loaded in 3.x. A sparse `HyperLogLog` from 3.x becomes dense when loaded,
+  because it lacks the extra hash bits that sparse representation now stores.
+  Its registers and estimate are the same.
+* HyperLogLogs are now compared by their contents, so two with the same elements
+  are equal. As usual for objects that can change, they are no longer hashable and
+  can't be in a `set` or be the keys of a `dict`.
+* Unpickling now validates the pickled state and raises `ValueError` or
+  `TypeError` if it does not describe a valid `HyperLogLog`.
+* Estimates of sparse HyperLogLogs differ from 3.x (see below). Merging a dense
+  `HyperLogLog` into a sparse one always makes it dense.
+* A sparse `HyperLogLog` now becomes dense after a fixed number of elements, 768
+  for `p=12`. `max_sparse_list_size` no longer affects this, it only sets the
+  default size of the buffer.
+
+**New features:**
+
+* Estimates are nearly exact while a `HyperLogLog` is sparse. Sparse
+  representation now stores 26 bits of each hash instead of a register index,
+  still using 4 bytes per entry. With `p=12` the typical error for up to 768
+  elements is about 0.01%, down from 1.1%.
+* The default estimate no longer depends on the order in which elements were
+  added or merged, or on when it was queried.
+* `intersection_cardinality()` is nearly exact when both HyperLogLogs are
+  sparse, even if they have few elements in common.
+* `intersection_cardinality()` is more accurate for dense HyperLogLogs. It now
+  maximizes the joint likelihood of the registers. Before, it used a closed form
+  that was described as this method but only slightly better than
+  inclusion-exclusion. For two sets of the same size with 1% of their union in
+  common, the typical error is about half of what it was. A query takes
+  longer, about 50 us instead of 12 us for `p=12`.
+* Added `HyperLogLog(fingerprints=True)`, which stores 6 more bits per register to
+  estimate small intersections better. If two sets of the same size have 1% of
+  their union in common, the typical error is about 40% of that without them.
+* Added `cardinality(method='martingale')`, an estimate with about 20% less
+  error than the default for HyperLogLogs that are not merged. It is also
+  available for `intersection_cardinality()`, where it helps if the intersection
+  is large.
+* Added `to_bytes()` and `from_bytes()` for storing a HyperLogLog in a documented
+  format that doesn't depend on Python and that is safe to load.
+* HyperLogLogs with different `p` can be combined. `merge()` accepts one with a
+  larger `p`, `intersection_cardinality()` accepts any, and `reduce(p)` gives a
+  copy with a smaller `p`.
+* `merge()` and `intersection_cardinality()` accept a `HyperLogLog` when called on
+  an object of a subclass.
+* Added `A | B` and `union_cardinality()` for unions without changing either
+  HyperLogLog.
+* Added `HLL.__version__`, type hints, help texts with signatures and a readable
+  `repr()`. `sys.getsizeof()` now includes the registers.
+* Added `add_many(iterable)` for adding every element of an iterable in one
+  call. This is about twice as fast as calling `add()` in a loop on a list.
+* `add()` and `hash()` now also accept `bytearray`, `memoryview` and other
+  objects that export a contiguous buffer. The `TypeError` for other types is
+  clearer.
+* `seed` accepts the full 64 bit range, 0 to 2^64 - 1. Seeds above 2^31 - 1
+  used to raise `OverflowError`.
+* Added support and wheels for Python 3.14 and 3.15.
+* Added wheels for ARM Linux and for macOS (Intel and ARM).
+* Added `benchmark.py` for timing inserts, cardinality, merge and pickling,
+  and for comparing two builds.
+
+**Performance:**
+
+* `add()` and `hash()` take their argument directly instead of parsing an
+  argument tuple. Calling `add()` in a loop is 2-3x faster.
+* Pickles store registers as bytes instead of a list of integers, which makes
+  them smaller and faster to write and load.
+* Merging a sparse `HyperLogLog` into a dense one only visits the registers that
+  the sparse one uses. For `p=14` and 500 elements this takes about 2 us instead
+  of 110 us.
+
+**Bug fixes:**
+
+* Fixed writes past the end of the buffer for very large values of
+  `max_sparse_buffer_size` and for `max_sparse_list_size=1`, and an access to the
+  byte before the registers when reading or writing register 0.
+* Fixed a register value of 65 being produced when every hashed bit after the
+  register index was zero, which overwrote the neighbouring register. Random
+  input triggers this with probability 2^-(64 - p) per element.
+* Fixed the estimate for registers that hold the largest value: it used the wrong
+  count, and was undefined when every register held it.
+* Fixed a crash when adding or hashing an input of 2 GiB or more, and only a
+  prefix being hashed for inputs of 4 GiB or more.
+* Fixed large values of `p`: values were stored in the wrong registers in sparse
+  representation above 26, `size()` was wrong above 30, and `p=63` allocated a
+  single byte in dense representation. Some values out of range were accepted,
+  for example `p=65548` as `p=12`.
+* Fixed crashes when pickling runs out of memory, when `__init__()` is called
+  again on an existing `HyperLogLog` (which also leaked memory), and in `add()`
+  if `__init__()` failed or was never called.
+* Unpickling now rebuilds the register histogram and the cached cardinality from
+  the registers, so neither can disagree with them.
+
+Changes in earlier versions are listed in the
+[README of 3.0.0](https://github.com/ascv/HyperLogLog/blob/66afcf7ee45e68f51ea033c2f8b6dea85d2da6cf/README.md#changelog).
 
 License
 =======
